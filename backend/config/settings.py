@@ -1,0 +1,116 @@
+"""
+Django settings for the AI Knowledge Space backend.
+
+SQLite for the prototype; swap DATABASES for PostgreSQL when scaling.
+"""
+
+from pathlib import Path
+import os
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+# SECURITY WARNING: keep the secret key used in production secret!
+SECRET_KEY = os.environ.get('NEWS_DASHBOARD_SECRET_KEY', 'django-insecure-local-dev-only')
+
+# SECURITY WARNING: don't run with debug turned on in production!
+DEBUG = True
+
+ALLOWED_HOSTS = ['*']
+
+# Application definition
+INSTALLED_APPS = [
+    'django.contrib.admin',
+    'django.contrib.auth',
+    'django.contrib.contenttypes',
+    'django.contrib.sessions',
+    'django.contrib.messages',
+    'django.contrib.staticfiles',
+    'rest_framework',
+    'corsheaders',
+    'brain',
+    'ingest',
+]
+
+MIDDLEWARE = [
+    'django.middleware.security.SecurityMiddleware',
+    'django.contrib.sessions.middleware.SessionMiddleware',
+    'corsheaders.middleware.CorsMiddleware',
+    'django.middleware.common.CommonMiddleware',
+    'django.middleware.csrf.CsrfViewMiddleware',
+    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'django.contrib.messages.middleware.MessageMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+]
+
+ROOT_URLCONF = 'config.urls'
+
+TEMPLATES = [
+    {
+        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+        'DIRS': [],
+        'APP_DIRS': True,
+        'OPTIONS': {
+            'context_processors': [
+                'django.template.context_processors.request',
+                'django.contrib.auth.context_processors.auth',
+                'django.contrib.messages.context_processors.messages',
+            ],
+        },
+    },
+]
+
+WSGI_APPLICATION = 'config.wsgi.application'
+
+# Database — SQLite for the prototype
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
+    }
+}
+
+# Password validation
+AUTH_PASSWORD_VALIDATORS = [
+    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
+    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
+]
+
+# Internationalization
+LANGUAGE_CODE = 'en-us'
+TIME_ZONE = 'UTC'
+USE_I18N = True
+USE_TZ = True
+
+# Static files
+STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / 'static'
+
+# Media (AI-generated thumbnails)
+MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
+
+# Email
+MAILERS = {
+    'default': {
+        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+    },
+}
+
+# ── CORS: allow the Vite dev server ─────────────────────────
+CORS_ALLOWED_ORIGINS = [
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+]
+
+# ── Brain (Pi Hermes bridge with provider fallbacks) ─────────
+# Provider credentials stay on the Pi. The dashboard authenticates only to the
+# loopback-protected WireGuard/Caddy bridge using a dedicated bearer token.
+BRAIN_MODEL = os.environ.get('BRAIN_MODEL', 'gpt-5.6-luna')
+BRAIN_BASE_URL = os.environ.get('BRAIN_BASE_URL', 'https://10.8.0.1/hermes-brain/v1')
+BRAIN_API_KEY = os.environ.get('BRAIN_API_KEY', '')  # resolved from ~/.hermes/pi-hermes-bridge.env
+BRAIN_CA_CERT = os.environ.get('BRAIN_CA_CERT', str(Path.home() / '.hermes' / 'pi-caddy-root.crt'))
+BRAIN_TIMEOUT = int(os.environ.get('BRAIN_TIMEOUT', '240'))
+BRAIN_MAX_TOKENS = int(os.environ.get('BRAIN_MAX_TOKENS', '1200'))
+BRAIN_RETRIES = int(os.environ.get('BRAIN_RETRIES', '1'))

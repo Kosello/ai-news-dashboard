@@ -1,0 +1,10 @@
+django==6.1
+djangorestframework==3.18.0
+feedparser==6.0.14
+requests==2.34.2
+django-cors-headers==4.9.0
+trafilatura==2.2.0
+youtube-transcript-api
+# Metadata-only YouTube discovery; pinned to the verified working release.
+yt-dlp==2026.07.04
+Pillow==12.3.0

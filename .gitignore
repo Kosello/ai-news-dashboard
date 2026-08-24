@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Env / secrets
+.env
+*.key
+ollama_api_key.txt
+*.env
+
+# Node
+node_modules/
+dist/
+
+# Local runtime data
+backend/db.sqlite3
+backend/media/
+
+# Private / internal
+ops/
+.hermes/
+tts-handoff/
+jetson-tts-setup/
+jetson-tts-test/
+.DS_Store
