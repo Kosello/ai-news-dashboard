@@ -84,6 +84,7 @@ services:
       BRIEFING_JOBS_ENABLED: "1"
       AKS_DAILY_TTS_MODEL: "ella-v1-17b"
       AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
+      HERMES_MODERATION_WEBHOOK_SECRET_FILE: "/run/secrets/hermes-moderation-webhook-secret"
     working_dir: /app
     entrypoint: []
     volumes:
@@ -96,6 +97,7 @@ services:
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-key:/run/secrets/pc-tts-key:ro
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-known-hosts:/run/secrets/pc-tts-known-hosts:ro
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pi-pc-control-token:/run/secrets/pi-pc-control-token:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/hermes-moderation-webhook-secret:/run/secrets/hermes-moderation-webhook-secret:ro
     command:
       - sh
       - -c
@@ -106,6 +108,16 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
+
+  content-worker:
+    extends:
+      service: briefing-worker
+    command:
+      - sh
+      - -c
+      - >-
+        python manage.py migrate --noinput
+        && exec python manage.py run_content_worker --poll-seconds 2
 
   frontend:
     image: node:22-bookworm-slim

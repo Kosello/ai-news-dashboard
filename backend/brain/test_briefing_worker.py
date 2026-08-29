@@ -1,4 +1,5 @@
 import wave
+from django.utils import timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -6,7 +7,7 @@ from unittest.mock import Mock, patch
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 
-from brain.models import BriefingChunk, BriefingJob, VoiceSummary
+from brain.models import BriefingChunk, BriefingJob, IngestRun, VoiceSummary
 from brain.tts import TTSUnavailableError
 
 
@@ -28,6 +29,9 @@ class BriefingWorkerTests(TestCase):
         self, run_ingest, compose_daily_script, open_session
     ):
         compose_daily_script.return_value = ('First sentence. Second sentence.', [])
+        run_ingest.return_value = IngestRun.objects.create(
+            status=IngestRun.Status.DONE, finished_at=timezone.now()
+        )
 
         def generate(text, output, model=None, timeout=None, seed=None):
             write_test_wav(Path(output))

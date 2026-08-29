@@ -88,6 +88,10 @@ export function triggerIngest() {
   return request('/ingest/run/', { method: 'POST' })
 }
 
+export function fetchIngestRun(id) {
+  return request(`/ingest-runs/${id}/`)
+}
+
 export function fetchVoice() {
   return request('/voice/')
 }

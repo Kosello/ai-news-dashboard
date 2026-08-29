@@ -30,6 +30,9 @@ LEASE_NAME = "daily-briefing"
 LEASE_DURATION = timedelta(minutes=20)
 DEFAULT_STALE_AFTER = timedelta(minutes=25)
 DEFAULT_WORKER_ID = f"inline-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
+CONTENT_WAIT_TIMEOUT = timedelta(minutes=30)
+WAIT_RETRY_DELAY = timedelta(seconds=15)
+WAIT_MAX_RETRY_DELAY = timedelta(minutes=2)
 
 
 class BriefingJobCancelled(RuntimeError):
@@ -239,6 +242,7 @@ def create_or_reuse_job(minutes: int, refresh: bool = True) -> tuple[BriefingJob
                     idempotency_key=key,
                     status=BriefingJob.Status.QUEUED,
                     stage=BriefingJob.Stage.QUEUED,
+                    content_deadline_at=timezone.now() + CONTENT_WAIT_TIMEOUT,
                 )
         except IntegrityError:
             existing = (
@@ -310,6 +314,7 @@ def claim_next_job(worker_id: str | None = None) -> BriefingJob | None:
         candidate = (
             BriefingJob.objects.select_for_update()
             .filter(status__in=(BriefingJob.Status.QUEUED, BriefingJob.Status.RETRYING))
+            .filter(Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=timezone.now()))
             .order_by("requested_at", "id")
             .first()
         )
@@ -377,6 +382,9 @@ def serialize_job(job: BriefingJob) -> dict[str, Any]:
         "progress_current": job.progress_current,
         "progress_total": job.progress_total,
         "queue_position": queue_position(job),
+        "ingest_run_id": job.ingest_run_id,
+        "next_attempt_at": job.next_attempt_at.isoformat() if job.next_attempt_at else None,
+        "content_deadline_at": job.content_deadline_at.isoformat() if job.content_deadline_at else None,
         "route": job.route,
         "voice_profile": job.voice_profile,
         "pc_was_online": job.pc_was_online,
@@ -404,18 +412,29 @@ def requeue_job(job_id, *, event_type: str, message: str) -> BriefingJob:
         job = BriefingJob.objects.select_for_update().get(pk=job_id)
         if job.status != BriefingJob.Status.FAILED or not job.retryable:
             raise ValueError("Only retryable failed briefing jobs can be requeued")
+        restart_content = job.error_code in {
+            "MODERATION_DISPATCH_FAILED",
+            "MODERATION_TIMEOUT",
+            "STORY_PUBLICATION_FAILED",
+            "NO_FRESH_STORIES",
+        }
         job.status = BriefingJob.Status.RETRYING
         job.stage = BriefingJob.Stage.QUEUED
         job.started_at = None
         job.heartbeat_at = None
         job.worker_id = ""
         job.completed_at = None
+        job.next_attempt_at = None
+        if restart_content:
+            job.ingest_run = None
+            job.content_deadline_at = timezone.now() + CONTENT_WAIT_TIMEOUT
         job.error_code = ""
         job.error_message = ""
         job.error_details = {}
         job.retry_count += 1
         job.save(update_fields=[
             "status", "stage", "started_at", "heartbeat_at", "worker_id", "completed_at",
+            "next_attempt_at", "ingest_run", "content_deadline_at",
             "error_code", "error_message", "error_details", "retry_count",
         ])
         _append_job_event_locked(job, event_type, message)
@@ -433,6 +452,35 @@ def cancel_job(job_id) -> BriefingJob:
         job.worker_id = ""
         job.heartbeat_at = None
         job.completed_at = timezone.now()
-        job.save(update_fields=["status", "stage", "worker_id", "heartbeat_at", "completed_at"])
+        job.next_attempt_at = None
+        job.save(update_fields=["status", "stage", "worker_id", "heartbeat_at", "completed_at", "next_attempt_at"])
         _append_job_event_locked(job, "cancelled", "Briefing job cancelled by user")
+        return job
+
+
+
+def defer_for_content(
+    job_id,
+    worker_id: str,
+    *,
+    stage: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+    delay: timedelta = WAIT_RETRY_DELAY,
+) -> BriefingJob:
+    """Return a running briefing job to the queue while content settles."""
+    now = timezone.now()
+    with transaction.atomic():
+        job = BriefingJob.objects.select_for_update().get(pk=job_id)
+        if job.status == BriefingJob.Status.CANCELLED:
+            raise BriefingJobCancelled("Briefing job was cancelled")
+        if job.status != BriefingJob.Status.RUNNING or job.worker_id != worker_id:
+            raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
+        job.status = BriefingJob.Status.RETRYING
+        job.stage = stage
+        job.next_attempt_at = now + delay
+        job.worker_id = ""
+        job.heartbeat_at = None
+        job.save(update_fields=["status", "stage", "next_attempt_at", "worker_id", "heartbeat_at"])
+        _append_job_event_locked(job, "content_waiting", message, details or {})
         return job

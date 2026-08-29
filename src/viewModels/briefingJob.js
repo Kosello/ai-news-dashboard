@@ -3,6 +3,8 @@ const ACTIVE_STATUSES = new Set(['queued', 'running', 'retrying'])
 const STAGE_LABELS = {
   queued: 'Waiting in queue',
   refreshing: 'Refreshing news',
+  waiting_for_moderation: 'Waiting for Hermes review',
+  waiting_for_publication: 'Publishing approved stories',
   selecting: 'Selecting stories',
   composing: 'Writing briefing',
   tts_planning: 'Planning audio route',

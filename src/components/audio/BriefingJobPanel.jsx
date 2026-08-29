@@ -12,6 +12,9 @@ export function BriefingJobPanel({ job, onRetry, onCancel, onResolve }) {
       </div>
       <div className="briefing-job__status"><span>{view.statusLabel}</span><span>{view.progressPercent}%</span></div>
       <div className="briefing-job__progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={view.progressPercent}><span style={{ width: `${view.progressPercent}%` }} /></div>
+      {job.ingest_run_id && ['waiting_for_moderation', 'waiting_for_publication'].includes(job.stage) && (
+        <p className="briefing-job__waiting">Run #{job.ingest_run_id} is still being processed. The existing briefing remains available.</p>
+      )}
 
       {view.error && <div className="briefing-job__error" role="alert">
         <span className="eyebrow">System facts</span>

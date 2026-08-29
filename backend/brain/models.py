@@ -35,6 +35,7 @@ class Signal(TimeStampedModel):
 
     class Moderation(models.TextChoices):
         PENDING = 'pending', 'Pending'
+        REVIEWING = 'reviewing', 'Reviewing'
         APPROVED = 'approved', 'Approved'
         REJECTED = 'rejected', 'Rejected'
 
@@ -57,6 +58,12 @@ class Signal(TimeStampedModel):
     # Moderation (hermes mode)
     moderation = models.CharField(max_length=16, choices=Moderation.choices, default=Moderation.APPROVED)
     moderated_by = models.CharField(max_length=16, blank=True, default='')
+    ingest_run = models.ForeignKey(
+        'IngestRun', null=True, blank=True, on_delete=models.SET_NULL, related_name='signals'
+    )
+    moderation_claim_token = models.CharField(max_length=64, blank=True, default='')
+    moderation_claimed_at = models.DateTimeField(null=True, blank=True)
+    moderation_claimed_by = models.CharField(max_length=96, blank=True, default='')
     # YouTube video id (for embeds)
     video_id = models.CharField(max_length=32, blank=True, default='')
 
@@ -143,6 +150,73 @@ class IngestRun(TimeStampedModel):
 
     def __str__(self):
         return f'IngestRun #{self.pk} ({self.status})'
+
+
+class ModerationDispatch(TimeStampedModel):
+    """Durable request for Hermes to review one ingest run."""
+
+    class Status(models.TextChoices):
+        QUEUED = 'queued', 'Queued'
+        SENDING = 'sending', 'Sending'
+        ACCEPTED = 'accepted', 'Accepted'
+        RETRYING = 'retrying', 'Retrying'
+        FAILED = 'failed', 'Failed'
+
+    ingest_run = models.OneToOneField(IngestRun, on_delete=models.CASCADE, related_name='moderation_dispatch')
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
+    attempts = models.PositiveIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    delivery_id = models.CharField(max_length=128, blank=True, default='')
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['created_at', 'id']
+
+
+class SignalPublicationJob(TimeStampedModel):
+    """Durable classify/create/summarize work for one approved Signal."""
+
+    class Status(models.TextChoices):
+        QUEUED = 'queued', 'Queued'
+        RUNNING = 'running', 'Running'
+        RETRYING = 'retrying', 'Retrying'
+        COMPLETED = 'completed', 'Completed'
+        FAILED = 'failed', 'Failed'
+
+    signal = models.OneToOneField(Signal, on_delete=models.CASCADE, related_name='publication_job')
+    story = models.ForeignKey('Story', null=True, blank=True, on_delete=models.SET_NULL, related_name='publication_jobs')
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
+    attempts = models.PositiveIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    claimed_by = models.CharField(max_length=96, blank=True, default='')
+    last_error = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['created_at', 'id']
+
+
+class StoryResearchJob(TimeStampedModel):
+    """Lower-priority durable research enrichment for one Story."""
+
+    class Status(models.TextChoices):
+        QUEUED = 'queued', 'Queued'
+        RUNNING = 'running', 'Running'
+        RETRYING = 'retrying', 'Retrying'
+        COMPLETED = 'completed', 'Completed'
+        FAILED = 'failed', 'Failed'
+
+    story = models.OneToOneField('Story', on_delete=models.CASCADE, related_name='research_job')
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
+    attempts = models.PositiveIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    claimed_by = models.CharField(max_length=96, blank=True, default='')
+    last_error = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['created_at', 'id']
 
 
 class Setting(TimeStampedModel):
@@ -288,6 +362,8 @@ class BriefingJob(models.Model):
         REFRESHING = 'refreshing', 'Refreshing stories'
         SELECTING = 'selecting', 'Selecting stories'
         COMPOSING = 'composing', 'Composing briefing'
+        WAITING_FOR_MODERATION = 'waiting_for_moderation', 'Waiting for Hermes moderation'
+        WAITING_FOR_PUBLICATION = 'waiting_for_publication', 'Waiting for Story publication'
         TTS_PLANNING = 'tts_planning', 'Planning audio route'
         TTS_GENERATING = 'tts_generating', 'Generating audio chunks'
         VALIDATING = 'validating', 'Validating audio'
@@ -305,6 +381,11 @@ class BriefingJob(models.Model):
         choices=RequestedMinutes.choices, default=RequestedMinutes.FIFTEEN
     )
     refresh = models.BooleanField(default=True)
+    ingest_run = models.ForeignKey(
+        'IngestRun', null=True, blank=True, on_delete=models.SET_NULL, related_name='briefing_jobs'
+    )
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    content_deadline_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
     stage = models.CharField(max_length=32, choices=Stage.choices, default=Stage.QUEUED)
     progress_current = models.PositiveIntegerField(default=0)

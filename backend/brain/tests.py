@@ -121,7 +121,7 @@ class FeedbackWeightTests(TestCase):
 
 
 class ModerationRecoveryTests(TestCase):
-    def test_failed_publish_returns_signal_to_pending(self):
+    def test_approval_is_queued_without_running_brain_work(self):
         signal = Signal.objects.create(
             source=Signal.SourceKind.YOUTUBE,
             url='https://www.youtube.com/watch?v=abcdefghijk',
@@ -132,15 +132,15 @@ class ModerationRecoveryTests(TestCase):
             moderation=Signal.Moderation.PENDING,
         )
 
-        with patch('ingest.pipeline._publish_signal', return_value=None):
-            returned_signal, story, error = moderate_signal(signal.pk, 'approve', moderator='hermes')
+        returned_signal, story, error = moderate_signal(signal.pk, 'approve', moderator='hermes')
 
         returned_signal.refresh_from_db()
         self.assertIsNone(story)
-        self.assertIsNotNone(error)
-        self.assertEqual(returned_signal.moderation, Signal.Moderation.PENDING)
+        self.assertIsNone(error)
+        self.assertEqual(returned_signal.moderation, Signal.Moderation.APPROVED)
         self.assertFalse(returned_signal.processed)
-        self.assertEqual(returned_signal.moderated_by, '')
+        self.assertEqual(returned_signal.moderated_by, 'hermes')
+        self.assertTrue(returned_signal.publication_job)
 
 
 class SettingsAPITests(TestCase):

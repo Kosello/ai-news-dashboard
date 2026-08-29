@@ -8,6 +8,9 @@ from brain.models import (
     Feedback,
     IngestRun,
     Interest,
+    ModerationDispatch,
+    SignalPublicationJob,
+    StoryResearchJob,
     Setting,
     Signal,
     Story,
@@ -90,3 +93,24 @@ class BriefingChunkAdmin(admin.ModelAdmin):
 class FeedbackAdmin(admin.ModelAdmin):
     list_display = ('story', 'value', 'updated_at')
     list_filter = ('value',)
+
+
+@admin.register(ModerationDispatch)
+class ModerationDispatchAdmin(admin.ModelAdmin):
+    list_display = ('ingest_run', 'status', 'attempts', 'delivery_id', 'accepted_at', 'updated_at')
+    list_filter = ('status',)
+    ordering = ('-created_at',)
+
+
+@admin.register(SignalPublicationJob)
+class SignalPublicationJobAdmin(admin.ModelAdmin):
+    list_display = ('signal', 'status', 'attempts', 'story', 'updated_at')
+    list_filter = ('status',)
+    ordering = ('-created_at',)
+
+
+@admin.register(StoryResearchJob)
+class StoryResearchJobAdmin(admin.ModelAdmin):
+    list_display = ('story', 'status', 'attempts', 'updated_at')
+    list_filter = ('status',)
+    ordering = ('-created_at',)

@@ -756,11 +756,11 @@ The main pipeline is:
 fetch
   → persist new signals
   → cheap local dedupe
-  → moderation
-  → brain classification
-  → story creation or attachment
-  → summary
-  → deep research
+  → durable Hermes moderation dispatch
+  → claimed approve/reject decision
+  → durable Story publication
+  → brain classification and summary
+  → lower-priority deep research
   → thumbnail attachment
   → personalized ranking
 ```
@@ -844,7 +844,7 @@ The backend command is:
 python manage.py ingest
 ```
 
-The HTTP refresh endpoint starts ingestion in a background thread and then triggers the configured moderation job after the ingest completes.
+The HTTP refresh endpoint creates an `IngestRun` and starts ingestion in a background thread. In Hermes mode the run creates a durable moderation dispatch; the content worker sends a signed HMAC V2 event to the Pi Hermes gateway. The briefing worker waits for run-scoped moderation and Story publication without holding its worker lease.
 
 ---
 

@@ -70,3 +70,17 @@ class JobErrorTests(TestCase):
         self.assertIn('resume_chunks', SAFE_AUTOMATIC_ACTIONS)
         self.assertNotIn('modify_compose', SAFE_AUTOMATIC_ACTIONS)
         self.assertNotIn('touch_production', SAFE_AUTOMATIC_ACTIONS)
+
+
+class UpstreamContentFailureTests(TestCase):
+    def test_moderation_and_publication_failures_have_stable_codes(self):
+        moderation = classify_job_error(RuntimeError("Moderation dispatch failed for ingest run 4"))
+        publication = classify_job_error(RuntimeError("Story publication failed for ingest run 4"))
+        timeout = classify_job_error(RuntimeError("Moderation timed out for ingest run 4"))
+
+        self.assertEqual(moderation.code, "MODERATION_DISPATCH_FAILED")
+        self.assertEqual(publication.code, "STORY_PUBLICATION_FAILED")
+        self.assertEqual(timeout.code, "MODERATION_TIMEOUT")
+        self.assertTrue(moderation.retryable)
+        self.assertTrue(publication.retryable)
+        self.assertTrue(timeout.retryable)

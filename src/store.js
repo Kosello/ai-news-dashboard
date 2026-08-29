@@ -4,6 +4,7 @@ import {
   cancelBriefingJob,
   fetchBriefingJob,
   fetchBriefingJobs,
+  fetchIngestRun,
   fetchInterests,
   fetchQueue,
   fetchSettings,
@@ -138,19 +139,35 @@ export const useStore = create((set, get) => ({
     }
   },
 
-  // Refresh: trigger ingestion, wait, reload stories
+  // Refresh: trigger ingestion and follow its durable run state
   refreshing: false,
+  ingestRun: null,
   refresh: async () => {
-    set({ refreshing: true })
+    set({ refreshing: true, error: null })
     try {
-      await triggerIngest()
-      // Poll for fresh data after a short delay
-      setTimeout(async () => {
-        await get().loadStories()
-        set({ refreshing: false })
-      }, 5000)
+      const started = await triggerIngest()
+      set({ ingestRun: started })
+      const runId = started?.run_id
+      if (runId) {
+        for (let attempt = 0; attempt < 90; attempt += 1) {
+          const run = await fetchIngestRun(runId)
+          set({ ingestRun: run })
+          await get().loadQueue()
+          const workPending = (Number(run.pending) || 0)
+            + (Number(run.reviewing) || 0)
+            + (Number(run.publishing) || 0)
+          const dispatchPending = ['queued', 'sending', 'retrying'].includes(run.dispatch_status)
+          if (['done', 'failed'].includes(run.status) && workPending === 0 && !dispatchPending) break
+          await new Promise((resolve) => setTimeout(resolve, 2000))
+        }
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 5000))
+      }
+      await Promise.all([get().loadStories(), get().loadQueue()])
     } catch (error) {
-      set({ refreshing: false, error: String(error.message || error) })
+      set({ error: String(error.message || error) })
+    } finally {
+      set({ refreshing: false })
     }
   },
 

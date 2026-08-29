@@ -64,6 +64,12 @@ def classify_job_error(exc: Exception, stage: str = "") -> JobFailure:
         return JobFailure("SSH_AUTH_FAILED", message, stage, False, ("probe_routes",), {})
     if "wake" in lowered or "wol" in lowered:
         return JobFailure("WOL_FAILED", message, stage, True, ("probe_routes", "retry_stage"), {})
+    if "moderation dispatch failed" in lowered:
+        return JobFailure("MODERATION_DISPATCH_FAILED", message, stage, True, ("retry_stage",), {})
+    if "moderation timed out" in lowered:
+        return JobFailure("MODERATION_TIMEOUT", message, stage, True, ("retry_stage",), {})
+    if "story publication failed" in lowered:
+        return JobFailure("STORY_PUBLICATION_FAILED", message, stage, True, ("retry_stage",), {})
     if "json" in lowered:
         return JobFailure("LLM_INVALID_JSON", message, stage, True, ("retry_stage",), {})
     if isinstance(exc, TimeoutError) or "timed out" in lowered or "timeout" in lowered:

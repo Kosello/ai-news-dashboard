@@ -28,8 +28,11 @@ export function QueuePanel() {
   if (!queueOpen) return null
 
   const pending = queue?.pending_count ?? 0
+  const reviewing = queue?.reviewing_count ?? 0
+  const publishing = (queue?.publication_queued_count ?? 0) + (queue?.publication_running_count ?? 0)
   const preview = queue?.preview ?? []
   const lastStage = queue?.last_activity_stage ? STAGE_LABELS[queue.last_activity_stage] : null
+  const activeWork = pending + reviewing + publishing
 
   return (
     <div className="queue-overlay" onClick={closeQueue}>
@@ -43,6 +46,7 @@ export function QueuePanel() {
           <div className="queue-summary-count">
             <b>{pending}</b>
             <small>awaiting review</small>
+            {(reviewing > 0 || publishing > 0) && <small>{reviewing} reviewing · {publishing} publishing</small>}
           </div>
           <div className="queue-summary-meta">
             <span className="queue-live-dot" />
@@ -57,7 +61,7 @@ export function QueuePanel() {
           </div>
         </div>
 
-        {pending === 0 ? (
+        {activeWork === 0 ? (
           <div className="queue-empty">
             <span>✓</span>
             <p>Queue is clear — every signal has been reviewed.</p>
@@ -65,8 +69,9 @@ export function QueuePanel() {
         ) : (
           <>
             <div className="queue-note">
-              Hermes reviews up to 10 signals every 30 minutes. Approvals run the brain: classify → summarize → deep research.
+              Hermes reviews bounded batches. Approval queues Story publication; deep research runs afterward and does not block the briefing.
             </div>
+            {queue?.last_dispatch_error && <div className="queue-note queue-note--error" role="alert">{queue.last_dispatch_error}</div>}
             <ul className="queue-list">
               {preview.map((signal) => (
                 <li key={signal.id} className="queue-item">

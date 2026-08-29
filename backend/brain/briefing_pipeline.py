@@ -23,6 +23,7 @@ from brain.briefing_jobs import (
     BriefingJobCancelled,
     BriefingWorkerLeaseLost,
     append_job_event,
+    defer_for_content,
     require_active_job,
     transition_job,
 )
@@ -36,9 +37,60 @@ from brain.tts import (
     open_briefing_tts_session,
 )
 from brain.voice import compose_daily_script
+from ingest.content_worker import content_status_for_run
 from ingest.pipeline import run_ingest
 
 logger = logging.getLogger(__name__)
+
+
+class BriefingContentDeferred(RuntimeError):
+    """The job was returned to the queue while content settles."""
+
+
+class BriefingContentFailed(RuntimeError):
+    """The run-scoped moderation/publication path failed permanently."""
+
+
+def _ensure_content_ready(job_id, worker_id: str):
+    """Defer composition until this job's refresh has settled."""
+    job = require_active_job(job_id, worker_id)
+    if not job.ingest_run_id:
+        return job
+    status = content_status_for_run(job.ingest_run_id)
+    if status["dispatch_status"] == "failed":
+        raise BriefingContentFailed(
+            f"Moderation dispatch failed for ingest run {job.ingest_run_id}: {status['dispatch_error']}"
+        )
+    if status["publication_failed"]:
+        raise BriefingContentFailed(
+            f"Story publication failed for ingest run {job.ingest_run_id}: "
+            f"{status['publication_failed']} job(s) failed"
+        )
+    if status["ready"]:
+        return job
+    deadline = job.content_deadline_at
+    if deadline and timezone.now() >= deadline:
+        raise BriefingContentFailed(
+            f"Moderation timed out for ingest run {job.ingest_run_id}: "
+            f"{status['pending']} pending, {status['reviewing']} reviewing, "
+            f"{status['publication_pending']} publication job(s) pending"
+        )
+    stage = (
+        BriefingJob.Stage.WAITING_FOR_MODERATION
+        if status["pending"] or status["reviewing"] or status["dispatch_status"] in {"queued", "sending", "retrying"}
+        else BriefingJob.Stage.WAITING_FOR_PUBLICATION
+    )
+    defer_for_content(
+        job_id,
+        worker_id,
+        stage=stage,
+        message=(
+            "Waiting for Hermes moderation" if stage == BriefingJob.Stage.WAITING_FOR_MODERATION
+            else "Waiting for approved Stories to be published"
+        ),
+        details=status,
+    )
+    raise BriefingContentDeferred("Content is still settling")
 CHUNK_MAX_CHARS = 600
 CHUNK_TIMEOUT_SECONDS = 600
 
@@ -423,14 +475,21 @@ def execute_briefing_job(job_id, worker_id: str) -> BriefingJob:
     """Execute one worker-owned job, resuming its persisted chunks on retry."""
     job = _ensure_owned(job_id, worker_id)
     try:
-        if job.refresh and not job.script:
+        if job.refresh and not job.script and not job.ingest_run_id:
             _stage(
                 job_id, worker_id, BriefingJob.Stage.REFRESHING, "refreshing",
                 "Refreshing and deduplicating source feed",
             )
             _ensure_owned(job_id, worker_id)
-            run_ingest()
+            run = run_ingest()
+            _stage(
+                job_id, worker_id, BriefingJob.Stage.REFRESHING, "ingest_recorded",
+                "Ingest complete; waiting for run-scoped content processing",
+                ingest_run=run,
+            )
 
+        job = _ensure_owned(job_id, worker_id)
+        _ensure_content_ready(job_id, worker_id)
         job = _ensure_owned(job_id, worker_id)
         if not job.script:
             _stage(
@@ -470,6 +529,8 @@ def execute_briefing_job(job_id, worker_id: str) -> BriefingJob:
         )
         return _publish(job_id, worker_id)
     except BriefingJobCancelled:
+        return BriefingJob.objects.get(pk=job_id)
+    except BriefingContentDeferred:
         return BriefingJob.objects.get(pk=job_id)
     except BriefingWorkerLeaseLost:
         # Do not overwrite a job a different worker may now own.  Its expired

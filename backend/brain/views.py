@@ -3,9 +3,9 @@
 import json
 import logging
 import threading
-from pathlib import Path
 
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
@@ -235,7 +235,13 @@ def queue_view(request):
     how many signals are waiting, a peek at the queue, and when the
     brain last did anything (classify / summarize / research).
     """
-    from brain.models import BrainLog, Signal
+    from brain.models import (
+        BrainLog,
+        ModerationDispatch,
+        Signal,
+        SignalPublicationJob,
+        StoryResearchJob,
+    )
 
     pending = Signal.objects.filter(moderation=Signal.Moderation.PENDING).order_by('-published_at')
     preview = [
@@ -249,8 +255,21 @@ def queue_view(request):
         for signal in pending[:8]
     ]
     last = BrainLog.objects.order_by('-created_at').first()
+    publication = SignalPublicationJob.objects.all()
+    research = StoryResearchJob.objects.all()
+    dispatch = ModerationDispatch.objects.order_by('-updated_at').first()
     return Response({
         'pending_count': pending.count(),
+        'reviewing_count': Signal.objects.filter(moderation=Signal.Moderation.REVIEWING).count(),
+        'publication_queued_count': publication.filter(status=SignalPublicationJob.Status.QUEUED).count(),
+        'publication_running_count': publication.filter(status=SignalPublicationJob.Status.RUNNING).count(),
+        'publication_failed_count': publication.filter(status=SignalPublicationJob.Status.FAILED).count(),
+        'research_queued_count': research.filter(status=StoryResearchJob.Status.QUEUED).count(),
+        'research_running_count': research.filter(status=StoryResearchJob.Status.RUNNING).count(),
+        'research_failed_count': research.filter(status=StoryResearchJob.Status.FAILED).count(),
+        'last_dispatch_status': dispatch.status if dispatch else None,
+        'last_dispatch_error': dispatch.last_error if dispatch else '',
+        'last_dispatch_at': dispatch.updated_at.isoformat() if dispatch else None,
         'preview': preview,
         'last_activity_at': last.created_at.isoformat() if last else None,
         'last_activity_stage': last.stage if last else None,
@@ -410,113 +429,6 @@ def story_find_more(request, pk):
 
     result = find_more(story)
     return Response(result)
-
-
-@api_view(['GET', 'POST'])
-def briefing_jobs_view(request):
-    """List or enqueue durable daily briefing jobs."""
-    from brain.briefing_jobs import create_briefing_job, job_payload
-    from brain.models import BriefingJob
-
-    if request.method == 'GET':
-        jobs = BriefingJob.objects.prefetch_related('events').order_by('-requested_at')[:20]
-        return Response({'jobs': [job_payload(job) for job in jobs]})
-
-    data = request.data or {}
-    try:
-        minutes = int(data.get('requested_minutes', data.get('minutes', 15)))
-    except (TypeError, ValueError):
-        return Response({'detail': 'minutes must be one of 2, 5, 15 or 30'}, status=400)
-    refresh = data.get('refresh', True)
-    if not isinstance(refresh, bool):
-        refresh = str(refresh).strip().lower() not in {'0', 'false', 'no', 'off'}
-    key = request.headers.get('Idempotency-Key', '')
-    try:
-        job, reused = create_briefing_job(minutes, refresh, key)
-    except ValueError as exc:
-        return Response({'detail': str(exc)}, status=400)
-    payload = job_payload(job)
-    payload['reused'] = reused
-    return Response(payload, status=202)
-
-
-@api_view(['GET'])
-def briefing_job_detail_view(request, pk):
-    from brain.briefing_jobs import job_payload
-    from brain.models import BriefingJob
-
-    try:
-        job = BriefingJob.objects.prefetch_related('events').get(pk=pk)
-    except BriefingJob.DoesNotExist:
-        return Response({'detail': 'Not found.'}, status=404)
-    return Response(job_payload(job))
-
-
-@api_view(['POST'])
-def briefing_job_retry_view(request, pk):
-    from brain.briefing_jobs import append_job_event, job_payload
-    from brain.models import BriefingJob
-
-    try:
-        job = BriefingJob.objects.get(pk=pk)
-    except BriefingJob.DoesNotExist:
-        return Response({'detail': 'Not found.'}, status=404)
-    if job.status not in (BriefingJob.Status.FAILED, BriefingJob.Status.CANCELLED):
-        return Response({'detail': 'Only failed or cancelled jobs can be retried.'}, status=409)
-    job.status = BriefingJob.Status.RETRYING
-    job.stage = BriefingJob.Stage.QUEUED
-    job.started_at = None
-    job.completed_at = None
-    job.error_code = ''
-    job.error_message = ''
-    job.retryable = False
-    job.retry_count += 1
-    job.save()
-    append_job_event(job, 'retry_requested', 'Briefing job queued for retry')
-    return Response(job_payload(job), status=202)
-
-
-@api_view(['POST'])
-def briefing_job_cancel_view(request, pk):
-    from brain.briefing_jobs import append_job_event, job_payload
-    from brain.models import BriefingJob
-    from django.utils import timezone
-
-    try:
-        job = BriefingJob.objects.get(pk=pk)
-    except BriefingJob.DoesNotExist:
-        return Response({'detail': 'Not found.'}, status=404)
-    if job.status not in BriefingJob.ACTIVE_STATUSES:
-        return Response(job_payload(job), status=200)
-    job.status = BriefingJob.Status.CANCELLED
-    job.stage = BriefingJob.Stage.CANCELLED
-    job.completed_at = timezone.now()
-    job.save()
-    append_job_event(job, 'cancelled', 'Briefing job cancelled by the user')
-    return Response(job_payload(job))
-
-
-@api_view(['POST'])
-def briefing_job_resolve_view(request, pk):
-    """Apply the safe self-heal action: requeue a failed job."""
-    from brain.briefing_jobs import append_job_event, job_payload
-    from brain.models import BriefingJob
-
-    try:
-        job = BriefingJob.objects.get(pk=pk)
-    except BriefingJob.DoesNotExist:
-        return Response({'detail': 'Not found.'}, status=404)
-    if job.status != BriefingJob.Status.FAILED:
-        return Response({'detail': 'Only failed jobs can be resolved.'}, status=409)
-    job.status = BriefingJob.Status.RETRYING
-    job.stage = BriefingJob.Stage.QUEUED
-    job.error_code = ''
-    job.error_message = ''
-    job.retryable = False
-    job.retry_count += 1
-    job.save()
-    append_job_event(job, 'self_heal_requested', 'Safe self-heal requeued the briefing job')
-    return Response(job_payload(job), status=202)
 
 
 @api_view(['GET', 'POST'])
@@ -706,31 +618,63 @@ def _voice_summary_payload(summary):
 
 @api_view(['POST'])
 def ingest_run(request):
-    """Trigger an ingestion cycle immediately (refresh button).
+    """Start an ingestion cycle and return its durable run ID."""
+    from brain.models import IngestRun
 
-    Runs in a background thread so the request returns instantly. When the
-    ingest finishes, the Hermes moderation job is fired so new signals are
-    reviewed right away (no 30-min watchdog delay).
-    """
-    def _run_and_moderate():
+    run = IngestRun.objects.create()
+
+    def _run():
         try:
-            run_ingest()
-        finally:
-            # Fire the Hermes moderation job so the queue is reviewed now.
-            # Fire-and-forget: the CLI blocks until the job completes, so
-            # detach it — killing this thread must not kill the moderation.
-            import subprocess
-            hermes_bin = str(Path.home() / '.hermes' / 'hermes-agent' / 'venv' / 'bin' / 'hermes')
-            try:
-                subprocess.Popen(
-                    [hermes_bin, 'cron', 'run', '46238fa7c795'],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            except Exception:  # noqa: BLE001 — moderation trigger must never break ingest
-                pass
+            run_ingest(run)
+        except Exception as exc:  # noqa: BLE001 — persist background failures
+            logger.exception("Ingest run %s failed", run.pk)
+            run.status = IngestRun.Status.FAILED
+            run.errors = str(exc)[:4000]
+            run.finished_at = timezone.now()
+            run.save(update_fields=["status", "errors", "finished_at", "updated_at"])
 
-    thread = threading.Thread(target=_run_and_moderate, daemon=True)
+    thread = threading.Thread(target=_run, daemon=True)
     thread.start()
-    return Response({'status': 'started', 'message': 'Ingestion cycle started — fresh data in ~30s'})
+    return Response({
+        'status': 'started',
+        'run_id': run.pk,
+        'message': 'Ingestion cycle started; poll the run for progress',
+    }, status=202)
+
+
+@api_view(['GET'])
+def ingest_run_detail(request, pk):
+    """Return factual moderation/publication counts for one ingest run."""
+    from brain.models import IngestRun, ModerationDispatch, Signal, SignalPublicationJob
+
+    try:
+        run = IngestRun.objects.get(pk=pk)
+    except IngestRun.DoesNotExist:
+        return Response({'detail': 'Not found.'}, status=404)
+    signals = Signal.objects.filter(ingest_run=run)
+    publication = SignalPublicationJob.objects.filter(signal__ingest_run=run)
+    dispatch = ModerationDispatch.objects.filter(ingest_run=run).first()
+    return Response({
+        'id': run.pk,
+        'status': run.status,
+        'signals_fetched': run.signals_fetched,
+        'signals_new': run.signals_new,
+        'stories_created': run.stories_created,
+        'stories_updated': run.stories_updated,
+        'pending': signals.filter(moderation=Signal.Moderation.PENDING).count(),
+        'reviewing': signals.filter(moderation=Signal.Moderation.REVIEWING).count(),
+        'approved': signals.filter(moderation=Signal.Moderation.APPROVED).count(),
+        'rejected': signals.filter(moderation=Signal.Moderation.REJECTED).count(),
+        'publishing': publication.filter(status__in=(
+            SignalPublicationJob.Status.QUEUED,
+            SignalPublicationJob.Status.RUNNING,
+            SignalPublicationJob.Status.RETRYING,
+        )).count(),
+        'published': publication.filter(status=SignalPublicationJob.Status.COMPLETED).count(),
+        'publication_failed': publication.filter(status=SignalPublicationJob.Status.FAILED).count(),
+        'dispatch_status': dispatch.status if dispatch else 'none',
+        'dispatch_error': dispatch.last_error if dispatch else '',
+        'started_at': run.started_at.isoformat() if run.started_at else None,
+        'finished_at': run.finished_at.isoformat() if run.finished_at else None,
+        'errors': run.errors,
+    })

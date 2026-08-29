@@ -52,24 +52,31 @@ The Vite dev server proxies `/api` → `127.0.0.1:8000` (see `../vite.config.js`
 
 ## Moderation (Hermes — always on)
 
-Every new signal is held as `pending`; Hermes reviews and approves/rejects:
+Every new signal is held as `pending`; Hermes reviews and approves/rejects.
+The development handoff is durable and does not execute a Hermes binary from
+inside the NAS container:
 
-- `python manage.py pending_signals [--as-json]` — list the queue
-- `python manage.py moderate <id> approve|reject [--moderator NAME]` — decide
-- Cron job "AKS Hermes Moderation" (46238fa7c795) is **trigger-only** — it
-  has no schedule and no watchdog. It fires when an ingestion completes:
-  - The 3 ingest crons (06:00, 11:45, 18:00) run `aks-ingest.sh`, which
-    ingests then fires `hermes cron run 46238fa7c795` (fire-and-forget).
-  - The REFRESH button (`POST /api/ingest/run/`) does the same in a
-    background thread.
-- The job is pinned to `deepseek-v4-flash:0731` / `ollama-cloud` (drift-skip
-  guard would otherwise block it when the global config changes).
-- Batch limit: 10 signals per run, so each run completes in time and the
-  queue drains steadily.
+- `python manage.py pending_signals [--as-json]` — inspect the queue
+- `python manage.py claim_pending_signals --limit N --as-json` — claim a bounded batch
+- `python manage.py moderate <id> approve|reject [--moderator NAME]` — manual decision
+- `python manage.py moderate_batch --claim-token TOKEN` — apply one complete batch
+- `python manage.py release_moderation_claim --claim-token TOKEN` — release a failed claim
+- ingestion creates a `ModerationDispatch`; the development content worker
+  sends a signed HMAC V2 event to the Pi Hermes webhook
+- Hermes receives only a development event and claims Signals through the
+  fixed dispatcher script; the route is shadow-only until the proposed policy
+  is explicitly approved
+- the approved model lane is `deepseek-v4-flash:0731` / `ollama-cloud`; it is
+  invoked with no tools for JSON-only moderation decisions
+
+Approval is intentionally fast: it queues Story publication instead of
+running classification, summarization, or deep research inline. The
+`content-worker` service performs those durable follow-up jobs.
 
 ## Deep research
 
-Every story approved by Hermes gets a deep research pass:
+Every usable Story approved by Hermes gets a lower-priority deep research pass.
+Research does not block Story publication or briefing selection:
 
 1. **Fetch full content** — trafilatura extracts the full article text, or
    youtube-transcript-api fetches the video transcript (no API key needed).
@@ -134,10 +141,11 @@ workstation path by default, and the Jetson/PC model can be selected explicitly.
 1. **Fetch** — each source is isolated; one failure never kills the cycle.
 2. **Dedupe** — cheap local title-overlap check first (no token cost), then
    the brain classifies with existing-story context.
-3. **Moderate** — auto: brain publishes. hermes: held pending for cron.
-4. **Classify** — brain returns `{category, importance, decay, is_duplicate,
-   duplicate_of, title}` as JSON.
-5. **Summarize** — brain writes a 2-sentence brief per story.
+3. **Moderate** — auto publishes through the brain; hermes holds Signals
+   pending and dispatches a bounded review batch to Hermes.
+4. **Publish** — approved Signals enter a durable job for classification,
+   Story creation/attachment, and summary generation.
+5. **Research** — usable Stories enter a separate lower-priority enrichment job.
 6. **Rank** — `signal = importance × exp(-age / half_life)`.
 
 ## Thumbnails

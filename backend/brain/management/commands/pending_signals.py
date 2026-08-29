@@ -18,13 +18,18 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument('--limit', type=int, default=10)
+        parser.add_argument('--ingest-run', type=int, default=None)
+        parser.add_argument('--include-reviewing', action='store_true')
         parser.add_argument('--as-json', action='store_true', help='Emit JSON for scripting')
 
     def handle(self, *args, **options):
-        pending = list(
-            Signal.objects.filter(moderation=Signal.Moderation.PENDING)
-            .order_by('-published_at')[: options['limit']]
-        )
+        statuses = [Signal.Moderation.PENDING]
+        if options['include_reviewing']:
+            statuses.append(Signal.Moderation.REVIEWING)
+        queryset = Signal.objects.filter(moderation__in=statuses)
+        if options['ingest_run'] is not None:
+            queryset = queryset.filter(ingest_run_id=options['ingest_run'])
+        pending = list(queryset.order_by('-published_at', '-pk')[: options['limit']])
         entries = [
             {
                 'id': signal.pk,
@@ -34,6 +39,8 @@ class Command(BaseCommand):
                 'author': signal.author,
                 'published_at': signal.published_at.isoformat() if signal.published_at else None,
                 'text': (signal.text or '')[:400],
+                'ingest_run_id': signal.ingest_run_id,
+                'moderation': signal.moderation,
             }
             for signal in pending
         ]

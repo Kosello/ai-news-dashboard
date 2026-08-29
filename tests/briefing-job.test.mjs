@@ -45,3 +45,14 @@ test('briefingJobOutcome distinguishes queued, completed, and failed jobs', () =
   assert.deepEqual(briefingJobOutcome({ status: 'completed', completed_summary_id: 42 }), { state: 'completed', summaryId: 42 })
   assert.deepEqual(briefingJobOutcome({ status: 'failed', error_message: 'No fresh stories' }), { state: 'failed', message: 'No fresh stories' })
 })
+
+
+test('briefingJobView labels upstream moderation waits as non-audio work', () => {
+  const view = briefingJobView({
+    id: 'waiting', requested_minutes: 15, status: 'retrying', stage: 'waiting_for_moderation',
+    ingest_run_id: 639, next_attempt_at: '2026-08-29T08:00:00Z', queue_position: 0,
+  })
+  assert.equal(view.statusLabel, 'Waiting for Hermes review')
+  assert.equal(view.progressPercent, 0)
+  assert.equal(view.canCancel, true)
+})

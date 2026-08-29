@@ -1,0 +1,109 @@
+from unittest.mock import patch
+
+from django.test import TestCase
+from django.utils import timezone
+
+from brain.models import IngestRun, ModerationDispatch, Signal, SignalPublicationJob, Story, StoryResearchJob
+from ingest.content_worker import run_once
+
+
+class ContentWorkerTests(TestCase):
+    def make_signal(self, title="Signal", run=None, moderation=Signal.Moderation.APPROVED):
+        return Signal.objects.create(
+            source=Signal.SourceKind.RSS,
+            url=f"https://example.com/{title.lower().replace(' ', '-')}",
+            title=title,
+            text="A source excerpt.",
+            content_hash=(title.encode().hex() + "0" * 64)[:64],
+            published_at=timezone.now(),
+            ingest_run=run,
+            moderation=moderation,
+        )
+
+    def test_dispatch_has_priority_over_publication(self):
+        run = IngestRun.objects.create()
+        signal = self.make_signal(run=run)
+        SignalPublicationJob.objects.create(signal=signal)
+        dispatch = ModerationDispatch.objects.create(ingest_run=run)
+
+        with patch("ingest.moderation_webhook.send_moderation_webhook") as send:
+            send.return_value = {"status": 202, "delivery_id": "delivery-1"}
+            result = run_once("worker-one")
+
+        self.assertEqual(result, "moderation_dispatched")
+        dispatch.refresh_from_db()
+        self.assertEqual(dispatch.status, ModerationDispatch.Status.ACCEPTED)
+        self.assertEqual(dispatch.delivery_id, "delivery-1")
+        self.assertEqual(SignalPublicationJob.objects.get(signal=signal).status, SignalPublicationJob.Status.QUEUED)
+        send.assert_called_once()
+
+    @patch("ingest.content_worker._publish_signal")
+    @patch("brain.client.BrainClient")
+    def test_publication_creates_a_usable_story_and_completes_job(self, brain, publish):
+        run = IngestRun.objects.create()
+        signal = self.make_signal("Publication", run=run)
+        job = SignalPublicationJob.objects.create(signal=signal)
+        story = Story.objects.create(title="Published story", published_at=signal.published_at)
+
+        def fake_publish(_brain, current_signal, _context, _run):
+            current_signal.processed = True
+            current_signal.duplicate_of = story
+            current_signal.save(update_fields=["processed", "duplicate_of", "updated_at"])
+            story.signals.add(current_signal)
+            return story
+
+        publish.side_effect = fake_publish
+        result = run_once("worker-two")
+
+        self.assertEqual(result, "story_published")
+        job.refresh_from_db()
+        signal.refresh_from_db()
+        self.assertEqual(job.status, SignalPublicationJob.Status.COMPLETED)
+        self.assertEqual(job.story_id, story.pk)
+        self.assertTrue(signal.processed)
+        brain.assert_called_once()
+
+    @patch("ingest.research.research_story")
+    def test_research_is_lower_priority_and_does_not_remove_story(self, research):
+        story = Story.objects.create(title="Ready story", summary="A brief summary")
+        job = StoryResearchJob.objects.create(story=story)
+        research.return_value = None
+
+        result = run_once("worker-three")
+
+        self.assertEqual(result, "research_completed")
+        job.refresh_from_db()
+        self.assertEqual(job.status, StoryResearchJob.Status.COMPLETED)
+        self.assertTrue(Story.objects.filter(pk=story.pk).exists())
+        research.assert_called_once_with(story)
+
+    @patch("ingest.content_worker._publish_signal", return_value=None)
+    def test_failed_publication_is_retried_without_losing_the_job(self, publish):
+        signal = self.make_signal("Retry")
+        job = SignalPublicationJob.objects.create(signal=signal)
+
+        result = run_once("worker-four")
+
+        self.assertEqual(result, "publication_failed")
+        job.refresh_from_db()
+        self.assertEqual(job.status, SignalPublicationJob.Status.RETRYING)
+        self.assertTrue(job.next_attempt_at)
+        publish.assert_called_once()
+
+
+    def test_stale_worker_cannot_finish_reclaimed_publication_job(self):
+        from ingest.content_worker import _finish_job
+
+        signal = self.make_signal("Reclaimed")
+        job = SignalPublicationJob.objects.create(
+            signal=signal,
+            status=SignalPublicationJob.Status.RUNNING,
+            claimed_by="worker-two",
+        )
+
+        changed = _finish_job(job, worker_id="worker-one", success=True)
+
+        self.assertFalse(changed)
+        job.refresh_from_db()
+        self.assertEqual(job.status, SignalPublicationJob.Status.RUNNING)
+        self.assertEqual(job.claimed_by, "worker-two")
