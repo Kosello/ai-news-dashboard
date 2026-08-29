@@ -56,7 +56,7 @@ class Signal(TimeStampedModel):
     )
     processed = models.BooleanField(default=False)
     # Moderation (hermes mode)
-    moderation = models.CharField(max_length=16, choices=Moderation.choices, default=Moderation.APPROVED)
+    moderation = models.CharField(max_length=16, choices=Moderation.choices, default=Moderation.PENDING)
     moderated_by = models.CharField(max_length=16, blank=True, default='')
     ingest_run = models.ForeignKey(
         'IngestRun', null=True, blank=True, on_delete=models.SET_NULL, related_name='signals'
@@ -224,6 +224,8 @@ class Setting(TimeStampedModel):
 
     class ModerationMode(models.TextChoices):
         AUTO = 'auto', 'Auto (brain moderates)'
+        WORKER = 'worker', 'Model worker moderates'
+        # Legacy label kept read-only for stored values; UI/API treat it as WORKER.
         HERMES = 'hermes', 'Hermes (cron moderates)'
 
     key = models.CharField(max_length=64, unique=True)

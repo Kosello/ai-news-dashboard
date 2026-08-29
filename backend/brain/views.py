@@ -88,7 +88,7 @@ def story_logs(request, pk):
 def _settings_payload():
     """Serializable source and scoring settings for the options panel."""
     return {
-        'moderation_mode': Setting.get('moderation_mode', 'hermes'),
+        'moderation_mode': 'worker' if Setting.get('moderation_mode', 'worker') == 'hermes' else Setting.get('moderation_mode', 'worker'),
         'youtube_enabled': Setting.get('youtube_enabled', 'true') == 'true',
         'youtube_search_enabled': Setting.get('youtube_search_enabled', 'true') == 'true',
         'youtube_search_max_queries': _read_bounded_setting('youtube_search_max_queries', 6, 1, 12),

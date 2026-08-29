@@ -4,9 +4,10 @@ Run via:  python manage.py ingest
 
 Moderation modes (Setting key `moderation_mode`):
   auto   — the brain classifies and publishes everything (current behavior)
-  hermes — new signals are held as `pending`; Hermes cron approves/rejects
-           them via `pending_signals` + `moderate`, and only approved
-           signals consume brain tokens.
+  worker — new signals are held as `pending`; the durable moderation
+           worker classifies them in fenced batches, and only approved
+           signals consume brain tokens. Legacy value 'hermes' reads as
+           'worker'.
 """
 
 import json
@@ -51,9 +52,20 @@ def story_fit(story):
     return interest_factor(story), vote_factor(story)
 
 
+MODE_ALIASES = {'hermes': 'worker'}
+
+
+def normalize_mode(mode):
+    """Map legacy mode names to current ones ('hermes' -> 'worker')."""
+    return MODE_ALIASES.get(str(mode).strip().lower(), str(mode).strip().lower())
+
+
 def moderation_mode():
-    """Current moderation mode: 'hermes' (always — the brain never auto-publishes)."""
-    return Setting.get('moderation_mode', 'hermes')
+    """Current moderation mode: 'worker' (durable fenced batches) or 'auto'.
+
+    A stored legacy value 'hermes' reads as 'worker' without rewriting the row.
+    """
+    return normalize_mode(Setting.get('moderation_mode', 'worker'))
 
 
 def youtube_enabled():
@@ -284,6 +296,10 @@ def run_ingest(run=None):
                 'content_hash': content_hash(item['url'], item['title']),
                 'video_id': item.get('video_id', ''),
                 'ingest_run': run,
+                # Fail closed: the initial INSERT pins the moderation status so a
+                # crash here can never leave a new Signal transiently approvable.
+                'moderation': Signal.Moderation.APPROVED if mode == 'auto' else Signal.Moderation.PENDING,
+                'moderated_by': 'auto' if mode == 'auto' else '',
             },
         )
         if created:
@@ -304,20 +320,14 @@ def run_ingest(run=None):
             run.stories_updated += 1
             continue
 
-        if mode == 'hermes':
-            # Hold for Hermes moderation — no brain tokens spent yet.
-            signal.moderation = Signal.Moderation.PENDING
-            signal.moderated_by = ''
-            signal.save()
+        if mode != 'auto':
+            # Worker mode: already inserted as `pending`; no local auto-publish.
             continue
 
-        # auto mode: the brain moderates and publishes.
-        signal.moderation = Signal.Moderation.APPROVED
-        signal.moderated_by = 'auto'
-        signal.save()
+        # auto mode: explicitly approved in the initial INSERT (moderated_by=auto).
         _publish_signal(brain, signal, existing_context, run)
 
-    if mode == 'hermes' and Signal.objects.filter(
+    if mode != 'auto' and Signal.objects.filter(
         ingest_run=run, moderation=Signal.Moderation.PENDING
     ).exists():
         ModerationDispatch.objects.get_or_create(ingest_run=run)

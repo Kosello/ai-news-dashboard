@@ -32,7 +32,7 @@ export function BriefingJobPanel({ job, onRetry, onCancel, onResolve }) {
       </div>}
 
       <div className="briefing-job__actions">
-        {view.canResolve && <button type="button" className="primary-button" onClick={() => onResolve(job.id, 'self_heal')}>Let Hermes fix it</button>}
+        {view.canResolve && <button type="button" className="primary-button" onClick={() => onResolve(job.id, 'self_heal')}>Resolve</button>}
         {view.canRetry && <button type="button" className="secondary-button" onClick={() => onRetry(job.id)}>Retry</button>}
         {view.canCancel && <button type="button" className="text-action" onClick={() => onCancel(job.id)}>Cancel</button>}
       </div>

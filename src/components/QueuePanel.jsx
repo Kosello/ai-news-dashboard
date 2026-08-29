@@ -51,7 +51,7 @@ export function QueuePanel() {
           <div className="queue-summary-meta">
             <span className="queue-live-dot" />
             <div>
-              <strong>HERMES MODERATION ACTIVE</strong>
+              <strong>MODEL MODERATION ACTIVE</strong>
               <small>
                 {lastStage
                   ? `Last brain activity: ${lastStage} · ${timeAgo(queue?.last_activity_at)}`
@@ -69,7 +69,7 @@ export function QueuePanel() {
         ) : (
           <>
             <div className="queue-note">
-              Hermes reviews bounded batches. Approval queues Story publication; deep research runs afterward and does not block the briefing.
+              The moderation worker reviews bounded batches. Approval queues Story publication; deep research runs afterward and does not block the briefing.
             </div>
             {queue?.last_dispatch_error && <div className="queue-note queue-note--error" role="alert">{queue.last_dispatch_error}</div>}
             <ul className="queue-list">

@@ -52,7 +52,7 @@ export function Header() {
         type="button"
         className="stream-btn"
         onClick={openStream}
-        title="Live stream — watch Hermes moderate and the brain work"
+        title="Live stream — watch the model moderate and the brain work"
       >
         <span className="stream-btn-dot" />
         <small>LIVE</small>
@@ -62,7 +62,7 @@ export function Header() {
         type="button"
         className={`queue-btn ${pending > 0 ? 'has-pending' : ''}`}
         onClick={openQueue}
-        title="Moderation queue — signals awaiting Hermes review"
+        title="Moderation queue — signals awaiting model review"
       >
         <span className="queue-dot" />
         <small>QUEUE</small>

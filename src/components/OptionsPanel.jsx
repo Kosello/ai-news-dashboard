@@ -27,8 +27,8 @@ export function OptionsPanel() {
 
           <div className="option-row">
             <div className="option-copy">
-              <strong>Hermes — always moderates</strong>
-              <small>Every new signal is held in a queue. Hermes reviews it, approves or rejects, and only approved signals reach the feed. The brain never auto-publishes.</small>
+              <strong>Model worker — always moderates</strong>
+              <small>Every new signal is held in a queue. The model worker reviews it, approves or rejects, and only approved signals reach the feed. The brain never auto-publishes.</small>
             </div>
             <span className="option-badge">ON</span>
           </div>

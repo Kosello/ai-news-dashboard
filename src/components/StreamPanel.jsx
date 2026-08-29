@@ -77,7 +77,7 @@ export function StreamPanel() {
 
         <div className="stream-sub">
           <span className="stream-sub-dot" />
-          <small>Hermes moderation + brain pipeline — live</small>
+          <small>Model moderation + brain pipeline — live</small>
         </div>
 
         {error && <div className="stream-error">Stream error: {error}</div>}
@@ -86,7 +86,7 @@ export function StreamPanel() {
           {streamEvents.length === 0 && !error && (
             <div className="stream-empty">
               <span>◌</span>
-              <p>No activity yet — the stream updates as Hermes moderates and the brain works.</p>
+              <p>No activity yet — the stream updates as the model moderates and the brain works.</p>
             </div>
           )}
           {streamEvents.map((event) => {

@@ -4,7 +4,7 @@ from unittest.mock import patch
 from django.test import TestCase
 from django.utils import timezone
 
-from brain.models import IngestRun, ModerationDispatch, Signal, SignalPublicationJob, Setting
+from brain.models import IngestRun, ModerationDispatch, Setting, Signal, SignalPublicationJob, Story
 from ingest.moderation_queue import apply_decisions, claim_pending_signals
 from ingest.pipeline import moderate_signal, run_ingest
 
@@ -114,3 +114,92 @@ class IngestDispatchTests(TestCase):
         self.assertEqual(signal.moderation, Signal.Moderation.PENDING)
         self.assertEqual(run.signals_new, 1)
         self.assertEqual(ModerationDispatch.objects.get(ingest_run=run).status, ModerationDispatch.Status.QUEUED)
+
+class FailClosedInsertionTests(TestCase):
+    """Task 1 RED: initial INSERT must be fail-closed; stored 'hermes' reads as worker.
+
+    These tests fail before Task 2 because Signal.moderation defaults to APPROVED
+    and run_ingest only pins PENDING in a later save.
+    """
+
+    def _item(self, url, title):
+        return {
+            "source": "rss",
+            "url": url,
+            "title": title,
+            "text": "A source excerpt.",
+            "author": "author",
+            "published_at": timezone.now(),
+        }
+
+    @patch("ingest.pipeline.fetch_all")
+    def test_worker_mode_signal_is_pending_in_initial_insert_defaults(self, fetch_all):
+        """The PENDING value must be inside get_or_create defaults, not a later save."""
+        fetch_all.return_value = ([self._item("https://example.com/initial", "Initial")], [])
+        Setting.set("moderation_mode", "worker")
+
+        captured = {}
+        original_get_or_create = Signal.objects.get_or_create
+
+        def capturing_get_or_create(*args, **kwargs):
+            captured.update(kwargs.get("defaults") or {})
+            return original_get_or_create(*args, **kwargs)
+
+        with patch.object(Signal.objects, "get_or_create", side_effect=capturing_get_or_create):
+            run = run_ingest()
+
+        self.assertEqual(run.signals_new, 1)
+        self.assertIn("moderation", captured, "moderation must be set in initial INSERT defaults")
+        self.assertEqual(captured["moderation"], Signal.Moderation.PENDING)
+
+    @patch("ingest.pipeline.fetch_all")
+    def test_auto_mode_signal_inserts_approved_explicitly(self, fetch_all):
+        fetch_all.return_value = ([self._item("https://example.com/auto", "Auto")], [])
+        Setting.set("moderation_mode", "auto")
+
+        with patch("ingest.pipeline.BrainClient"), patch("ingest.pipeline._publish_signal"):
+            run_ingest()
+
+        signal = Signal.objects.get(url="https://example.com/auto")
+        self.assertEqual(signal.moderation, Signal.Moderation.APPROVED)
+        self.assertEqual(signal.moderated_by, "auto")
+
+    def test_stored_hermes_setting_reads_as_worker_alias(self):
+        Setting.set("moderation_mode", "hermes")
+        from ingest.pipeline import moderation_mode
+
+        self.assertEqual(moderation_mode(), "worker")
+        self.assertEqual(Setting.get("moderation_mode"), "hermes")  # stored value untouched
+
+    def test_find_more_signal_creation_is_fail_closed(self):
+        """find_more creates run-less Signals; its INSERT must pin moderation=PENDING."""
+        from unittest.mock import patch as patch_fn
+
+        import brain.find_more as find_more_module
+
+        captured = {}
+        original_get_or_create = Signal.objects.get_or_create
+
+        def capturing_get_or_create(*args, **kwargs):
+            captured.update(kwargs.get("defaults") or {})
+            return original_get_or_create(*args, **kwargs)
+
+        story = Story.objects.create(title="Anchor story", published_at=timezone.now())
+        with patch_fn.object(Signal.objects, "get_or_create", side_effect=capturing_get_or_create), \
+                patch_fn.object(find_more_module, "_search_arxiv", return_value=[]), \
+                patch_fn.object(find_more_module, "_search_reddit", return_value=[{
+                    "source": "reddit",
+                    "url": "https://example.com/found-more",
+                    "title": "Found more",
+                    "text": "An excerpt.",
+                    "author": "someone",
+                    "published_at": None,
+                }]), \
+                patch_fn.object(find_more_module, "story_keywords", return_value=["keyword"]):
+            result = find_more_module.find_more(story)
+
+        self.assertEqual(result["queued"], 1)
+        self.assertIn("moderation", captured, "find_more must set moderation in initial INSERT defaults")
+        self.assertEqual(captured["moderation"], Signal.Moderation.PENDING)
+        signal = Signal.objects.get(url="https://example.com/found-more")
+        self.assertIsNone(signal.ingest_run_id)
