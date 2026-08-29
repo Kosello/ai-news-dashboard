@@ -125,5 +125,17 @@ BRAIN_TIMEOUT = int(os.environ.get('BRAIN_TIMEOUT', '240'))
 BRAIN_MAX_TOKENS = int(os.environ.get('BRAIN_MAX_TOKENS', '1200'))
 BRAIN_RETRIES = int(os.environ.get('BRAIN_RETRIES', '1'))
 
+# ── Moderation (durable batch pipeline, plan Tasks 12-16) ─────────────
+# Model pinning lives in ingest/moderation_contract (MODEL); the endpoint and
+# key file below are the only provider facts Django holds. No fallbacks.
+MODERATION_SERVICE_URL = os.environ.get('MODERATION_SERVICE_URL', 'http://moderation-service:8090')
+MODERATION_SERVICE_TOKEN_FILE = os.environ.get('MODERATION_SERVICE_TOKEN_FILE', '/run/secrets/moderation-service-token')
+MODERATION_EXPECTED_MODEL = os.environ.get('MODERATION_EXPECTED_MODEL', 'deepseek-v4-flash:0731')
+MODERATION_POLICY_VERSION = os.environ.get('MODERATION_POLICY_VERSION', 'signal-desk-v1')
+MODERATION_WRITES_ENABLED = os.environ.get('MODERATION_WRITES_ENABLED', '0').lower() in {'1', 'true', 'yes', 'on'}
+# S4: provider key file is mounted ONLY in the moderation-service container.
+MODERATION_PROVIDER_URL = os.environ.get('MODERATION_PROVIDER_URL', 'https://ollama.com/v1')
+MODERATION_PROVIDER_KEY_FILE = os.environ.get('MODERATION_PROVIDER_KEY_FILE', '')
+
 # Durable daily briefing worker is explicitly enabled only by development Compose.
 BRIEFING_JOBS_ENABLED = os.environ.get('BRIEFING_JOBS_ENABLED', '0').lower() in {'1', 'true', 'yes', 'on'}

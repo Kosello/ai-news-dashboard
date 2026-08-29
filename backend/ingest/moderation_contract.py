@@ -45,6 +45,9 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict:
     return seen
 
 
+MODEL = 'deepseek-v4-flash:0731'  # pinned moderation model (Task 5 contract)
+
+
 def canonical_json_bytes(value: Any) -> bytes:
     """Byte-stable canonical JSON: sorted keys, compact separators, UTF-8."""
     try:
