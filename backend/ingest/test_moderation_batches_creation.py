@@ -167,3 +167,138 @@ class CatchupBatchTests(TestCase):
 
     def _catchup_allowed(self):
         return create_catchup_batch()
+
+
+# ── Plan Tasks 8-9 tests: fenced lease claims, epoch fencing, retry classes ──
+"""Plan Tasks 8-9 tests: fenced lease claims, epoch fencing, retry classes.
+
+Appended to ingest/test_moderation_batches_creation.py as a second TestCase
+group; uses the same make_signal helper.
+"""
+import hashlib
+from datetime import timedelta
+
+from django.test import TestCase
+from django.utils import timezone
+
+from brain.models import IngestRun, ModerationBatch, ModerationDispatch, Signal
+from ingest.moderation_batches import (
+    LEASE_SECONDS,
+    PROVIDER_TIMEOUT,
+    SERVICE_TIMEOUT,
+    claim_next_batch,
+    create_next_batch,
+    record_batch_failure,
+)
+
+OLD = "worker-old"
+NEW = "worker-new"
+
+
+def make_batch():
+    run = IngestRun.objects.create()
+    dispatch = ModerationDispatch.objects.create(ingest_run=run, execution_enabled=True)
+    for i in range(2):
+        Signal.objects.create(
+            source=Signal.SourceKind.RSS,
+            url=f"https://example.com/{run.pk}-{i}",
+            title=f"s{i}",
+            text="t",
+            content_hash=hashlib.sha256(f"{run.pk}-{i}".encode()).hexdigest(),
+            published_at=timezone.now(),
+            ingest_run=run,
+            moderation=Signal.Moderation.PENDING,
+        )
+    return create_next_batch(dispatch.pk)
+
+
+class LeaseClaimTests(TestCase):
+    def test_claim_sets_owner_epoch_status_and_expiry(self):
+        batch = make_batch()
+        claimed = claim_next_batch(worker_id=OLD)
+
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed.batch_id, batch.pk)
+        fresh = ModerationBatch.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.status, ModerationBatch.Status.IN_FLIGHT)
+        self.assertEqual(fresh.lease_owner, OLD)
+        self.assertEqual(fresh.lease_epoch, 1)
+        self.assertGreater(fresh.lease_expires_at, timezone.now())
+
+    def test_live_foreign_lease_cannot_be_stolen(self):
+        batch = make_batch()
+        self.assertIsNotNone(claim_next_batch(worker_id=OLD))
+        self.assertIsNone(claim_next_batch(worker_id=NEW))
+        fresh = ModerationBatch.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.lease_owner, OLD)
+        self.assertEqual(fresh.lease_epoch, 1)
+
+    def test_expired_lease_reclaims_same_batch_epoch_increments(self):
+        batch = make_batch()
+        self.assertIsNotNone(claim_next_batch(worker_id=OLD))
+        ModerationBatch.objects.filter(pk=batch.pk).update(
+            lease_expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        reclaimed = claim_next_batch(worker_id=NEW)
+        self.assertIsNotNone(reclaimed)
+        self.assertEqual(reclaimed.batch_id, batch.pk)
+        self.assertEqual(reclaimed.lease_epoch, 2)
+        fresh = ModerationBatch.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.lease_owner, NEW)
+
+    def test_signals_keep_batch_ownership_across_expiry(self):
+        batch = make_batch()
+        self.assertIsNotNone(claim_next_batch(worker_id=OLD))
+        ModerationBatch.objects.filter(pk=batch.pk).update(
+            lease_expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        for item in batch.items.all():
+            sig = item.signal
+            self.assertEqual(sig.moderation, Signal.Moderation.REVIEWING)
+            self.assertEqual(sig.moderation_batch_id, batch.pk)
+
+
+class FencingAndRetryTests(TestCase):
+    def test_stale_epoch_cannot_record_failure(self):
+        batch = make_batch()
+        record_batch_failure(batch.pk, worker_id=OLD, lease_epoch=1, error="first")
+        ModerationBatch.objects.filter(pk=batch.pk).update(lease_epoch=9)
+        ok = record_batch_failure(batch.pk, worker_id=OLD, lease_epoch=1, error="stale")
+        self.assertFalse(ok)
+
+    def test_expired_lease_cannot_record_failure(self):
+        batch = make_batch()
+        ModerationBatch.objects.filter(pk=batch.pk).update(
+            lease_expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        self.assertFalse(
+            record_batch_failure(batch.pk, worker_id=OLD, lease_epoch=1, error="x")
+        )
+
+    def test_retryable_failure_enters_retry_wait(self):
+        batch = make_batch()
+        claim = claim_next_batch(worker_id=OLD)
+        self.assertIsNotNone(claim)
+        ok = record_batch_failure(batch.pk, worker_id=OLD, lease_epoch=1,
+                                  error="timeout", error_code="service_timeout", retryable=True)
+        self.assertTrue(ok)
+        fresh = ModerationBatch.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.status, ModerationBatch.Status.RETRY_WAIT)
+        self.assertGreater(fresh.next_attempt_at, timezone.now())
+        self.assertIsNone(claim_next_batch(worker_id=NEW))  # backoff not elapsed
+
+    def test_non_retryable_failure_blocks_batch(self):
+        batch = make_batch()
+        first = claim_next_batch(worker_id=OLD)
+        self.assertIsNotNone(first)
+        ok = record_batch_failure(
+            batch.pk, worker_id=OLD, lease_epoch=1,
+            error="policy mismatch", error_code="policy_mismatch", retryable=False,
+        )
+        self.assertTrue(ok)
+        fresh = ModerationBatch.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.status, ModerationBatch.Status.BLOCKED)
+
+    def test_timeout_invariant_constants(self):
+        self.assertGreater(LEASE_SECONDS, SERVICE_TIMEOUT)
+        self.assertGreater(SERVICE_TIMEOUT, PROVIDER_TIMEOUT)

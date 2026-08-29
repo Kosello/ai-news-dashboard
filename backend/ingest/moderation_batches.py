@@ -140,3 +140,151 @@ def _create_batch(*, dispatch_id, catchup: bool, limit: int) -> ModerationBatch 
             batch.coordination,
         )
         return batch
+
+
+# ── Plan Tasks 8-9: lease claim, fencing, retry scheduling ──────────────
+"""Plan Tasks 8-9 FINAL: lease claim, fencing, retry scheduling.
+
+Appended to backend/ingest/moderation_batches.py (after Task 7 creation code).
+"""
+import logging
+from datetime import timedelta
+
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+
+from brain.models import ModerationBatch
+
+logger = logging.getLogger(__name__)
+
+# Amendment m1: fail-fast timeout invariant (lease > service > provider).
+LEASE_SECONDS = 300
+SERVICE_TIMEOUT = 100
+PROVIDER_TIMEOUT = 90
+if not (LEASE_SECONDS > SERVICE_TIMEOUT > PROVIDER_TIMEOUT > 0):  # pragma: no cover
+    raise RuntimeError("timeout invariant violated: lease > service > provider required")
+
+RETRY_DELAYS = (30, 120, 600)
+
+
+class ClaimedBatch:
+    """Stable view handed to the worker after a successful claim."""
+
+    def __init__(self, batch):
+        self.batch_id = batch.pk
+        self.request_id = batch.request_id
+        self.request_sha256 = batch.request_sha256
+        self.lease_epoch = batch.lease_epoch
+        self.lease_expires_at = batch.lease_expires_at
+        self.items = [
+            {"ordinal": it.ordinal, "signal_id": it.signal_id, "input_sha256": it.input_sha256}
+            for it in batch.items.all()
+        ]
+
+
+def _retry_delay(attempts: int) -> int:
+    idx = min(max(int(attempts) - 1, 0), len(RETRY_DELAYS) - 1)
+    return RETRY_DELAYS[idx]
+
+
+def _claimable_qs(now):
+    return (
+        ModerationBatch.objects.filter(
+            Q(status=ModerationBatch.Status.READY)
+            | (Q(status=ModerationBatch.Status.RETRY_WAIT) & Q(next_attempt_at__lte=now))
+            | (
+                Q(status=ModerationBatch.Status.IN_FLIGHT)
+                & (
+                    Q(lease_owner="")
+                    | Q(lease_expires_at__isnull=True)
+                    | Q(lease_expires_at__lte=now)
+                )
+            )
+        )
+        .order_by("created_at", "pk")
+    )
+
+
+def claim_next_batch(worker_id: str, *, lease_seconds: int = LEASE_SECONDS):
+    """Claim the oldest claimable batch for this worker with epoch fencing.
+
+    A live foreign lease is never stolen. An expired lease (or ownerless
+    IN_FLIGHT batch) is reclaimed with lease_epoch incremented by 1; the
+    immutable request identity is unchanged.
+    """
+    now = timezone.now()
+    with transaction.atomic():
+        for candidate in _claimable_qs(now):
+            if (
+                candidate.status == ModerationBatch.Status.IN_FLIGHT
+                and candidate.lease_owner
+                and candidate.lease_expires_at
+                and candidate.lease_expires_at > now
+            ):
+                continue  # live foreign lease
+            new_epoch = candidate.lease_epoch + 1
+            changed = ModerationBatch.objects.filter(
+                pk=candidate.pk,
+                status=candidate.status,
+                lease_owner=candidate.lease_owner,
+                lease_epoch=candidate.lease_epoch,
+            ).update(
+                status=ModerationBatch.Status.IN_FLIGHT,
+                lease_owner=worker_id,
+                lease_expires_at=now + timedelta(seconds=lease_seconds),
+                lease_epoch=new_epoch,
+            )
+            if changed != 1:
+                continue  # raced; try next candidate
+            fresh = ModerationBatch.objects.get(pk=candidate.pk)
+            return ClaimedBatch(fresh)
+    return None
+
+
+def record_batch_failure(
+    batch_id: int,
+    *,
+    worker_id: str,
+    lease_epoch: int,
+    error: str = "",
+    error_code: str = "service_timeout",
+    retryable: bool = False,
+) -> bool:
+    """Fenced failure recording: owner + epoch + unexpired lease must all match."""
+    now = timezone.now()
+    with transaction.atomic():
+        fresh = ModerationBatch.objects.filter(pk=batch_id).first()
+        if fresh is None:
+            return False
+        if (
+            fresh.status != ModerationBatch.Status.IN_FLIGHT
+            or fresh.lease_owner != worker_id
+            or fresh.lease_epoch != lease_epoch
+            or fresh.lease_expires_at is None
+            or fresh.lease_expires_at <= now
+        ):
+            return False
+        if retryable:
+            fresh.status = ModerationBatch.Status.RETRY_WAIT
+            fresh.next_attempt_at = now + timedelta(
+                seconds=_retry_delay(fresh.attempts)
+            )
+        else:
+            fresh.status = ModerationBatch.Status.BLOCKED
+            fresh.next_attempt_at = None
+        fresh.lease_owner = ""
+        fresh.lease_expires_at = None
+        fresh.last_error_code = (error_code or "")[:32]
+        fresh.last_error = str(error or "")[:500]
+        fresh.save(update_fields=[
+            "status", "next_attempt_at", "lease_owner",
+            "last_error_code", "last_error", "updated_at",
+        ])
+        logger.info(
+            "moderation batch failure recorded: batch=%s code=%s retryable=%s",
+            batch_id,
+            fresh.last_error_code,
+            retryable,
+        )
+        return True
