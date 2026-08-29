@@ -1,6 +1,16 @@
 """Core models for the AI Knowledge Space brain."""
 
+import secrets
+import uuid
+
+from django.core.exceptions import ValidationError
 from django.db import models
+from django.utils import timezone
+
+
+# A nonzero 63-bit seed gives every durable TTS chunk a distinct acoustic seed.
+def generate_chunk_seed():
+    return secrets.randbelow((1 << 63) - 1) + 1
 
 
 class TimeStampedModel(models.Model):
@@ -143,7 +153,7 @@ class Setting(TimeStampedModel):
         HERMES = 'hermes', 'Hermes (cron moderates)'
 
     key = models.CharField(max_length=64, unique=True)
-    value = models.CharField(max_length=255, default='')
+    value = models.TextField(default='')
 
     class Meta:
         verbose_name = 'Setting'
@@ -166,6 +176,28 @@ class Setting(TimeStampedModel):
             obj.value = value
             obj.save()
         return obj
+
+
+class CurationRouteOption(TimeStampedModel):
+    """A non-secret provider/model route that the curation brain may use."""
+
+    class Provider(models.TextChoices):
+        HERMES_CODEX = 'hermes-codex', 'Hermes / Codex'
+        OLLAMA_CLOUD = 'ollama-cloud', 'Ollama Cloud'
+        OPENROUTER = 'openrouter', 'OpenRouter'
+
+    key = models.SlugField(max_length=64, unique=True)
+    label = models.CharField(max_length=120)
+    provider = models.CharField(max_length=32, choices=Provider.choices)
+    model = models.CharField(max_length=128)
+    enabled = models.BooleanField(default=True)
+    built_in = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['label', 'key']
+
+    def __str__(self):
+        return f'{self.label} ({self.provider}/{self.model})'
 
 
 class Interest(TimeStampedModel):
@@ -229,6 +261,200 @@ class VoiceSummary(TimeStampedModel):
 
     def __str__(self):
         return f'VoiceSummary {self.kind} #{self.pk} ({self.title[:40]})'
+
+
+class BriefingJob(models.Model):
+    """Durable request to build one daily audio briefing."""
+
+    class Kind(models.TextChoices):
+        DAILY = 'daily', 'Daily'
+
+    class RequestedMinutes(models.IntegerChoices):
+        TWO = 2, '2 minutes'
+        FIVE = 5, '5 minutes'
+        FIFTEEN = 15, '15 minutes'
+        THIRTY = 30, '30 minutes'
+
+    class Status(models.TextChoices):
+        QUEUED = 'queued', 'Queued'
+        RUNNING = 'running', 'Running'
+        RETRYING = 'retrying', 'Retrying'
+        COMPLETED = 'completed', 'Completed'
+        FAILED = 'failed', 'Failed'
+        CANCELLED = 'cancelled', 'Cancelled'
+
+    class Stage(models.TextChoices):
+        QUEUED = 'queued', 'Queued'
+        REFRESHING = 'refreshing', 'Refreshing stories'
+        SELECTING = 'selecting', 'Selecting stories'
+        COMPOSING = 'composing', 'Composing briefing'
+        TTS_PLANNING = 'tts_planning', 'Planning audio route'
+        TTS_GENERATING = 'tts_generating', 'Generating audio chunks'
+        VALIDATING = 'validating', 'Validating audio'
+        PUBLISHING = 'publishing', 'Publishing briefing'
+        COMPLETED = 'completed', 'Completed'
+        FAILED = 'failed', 'Failed'
+        CANCELLED = 'cancelled', 'Cancelled'
+
+    ACTIVE_STATUSES = (Status.QUEUED, Status.RUNNING, Status.RETRYING)
+    TERMINAL_STATUSES = (Status.COMPLETED, Status.FAILED, Status.CANCELLED)
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.DAILY)
+    requested_minutes = models.PositiveSmallIntegerField(
+        choices=RequestedMinutes.choices, default=RequestedMinutes.FIFTEEN
+    )
+    refresh = models.BooleanField(default=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
+    stage = models.CharField(max_length=32, choices=Stage.choices, default=Stage.QUEUED)
+    progress_current = models.PositiveIntegerField(default=0)
+    progress_total = models.PositiveIntegerField(default=0)
+    idempotency_key = models.CharField(max_length=64, db_index=True)
+    event_sequence = models.PositiveIntegerField(default=0)
+    requested_at = models.DateTimeField(default=timezone.now)
+    started_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    worker_id = models.CharField(max_length=96, blank=True, default='')
+    completed_at = models.DateTimeField(null=True, blank=True)
+    selected_story_ids = models.JSONField(default=list, blank=True)
+    script = models.TextField(blank=True, default='')
+    route = models.CharField(max_length=32, blank=True, default='')
+    voice_profile = models.CharField(max_length=64, blank=True, default='')
+    pc_was_online = models.BooleanField(null=True, blank=True)
+    pc_woken_by_job = models.BooleanField(default=False)
+    error_code = models.CharField(max_length=64, blank=True, default='')
+    error_message = models.TextField(blank=True, default='')
+    error_details = models.JSONField(default=dict, blank=True)
+    retryable = models.BooleanField(default=False)
+    retry_count = models.PositiveIntegerField(default=0)
+    llm_diagnosis = models.JSONField(default=dict, blank=True)
+    llm_diagnosis_text = models.TextField(blank=True, default='')
+    completed_summary = models.ForeignKey(
+        VoiceSummary, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='briefing_jobs',
+    )
+
+    class Meta:
+        ordering = ['requested_at', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['idempotency_key'],
+                condition=models.Q(status__in=['queued', 'running', 'retrying']),
+                name='brain_unique_active_briefing_key',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(progress_current__lte=models.F('progress_total')),
+                name='brain_briefing_progress_valid',
+            ),
+        ]
+
+    def __str__(self):
+        return f'BriefingJob {self.pk} ({self.status})'
+
+
+class BriefingWorkerLease(models.Model):
+    """One database-backed lease serializing the SQLite briefing worker."""
+
+    name = models.CharField(max_length=64, primary_key=True, default='daily-briefing')
+    owner_id = models.CharField(max_length=96, blank=True, default='')
+    lease_expires_at = models.DateTimeField(null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f'{self.name}: {self.owner_id or "available"}'
+
+
+class BriefingJobEventQuerySet(models.QuerySet):
+    """Prevent accidental mutation through Django's normal bulk APIs."""
+
+    def update(self, **kwargs):
+        raise ValidationError('BriefingJobEvent rows are append-only')
+
+    def delete(self):
+        raise ValidationError('BriefingJobEvent rows are append-only')
+
+
+class BriefingJobEventManager(models.Manager.from_queryset(BriefingJobEventQuerySet)):
+    pass
+
+
+class BriefingJobEvent(models.Model):
+    """Append-only, ordered facts emitted during a briefing job."""
+
+    objects = BriefingJobEventManager()
+
+    job = models.ForeignKey(BriefingJob, on_delete=models.CASCADE, related_name='events')
+    sequence = models.PositiveIntegerField()
+    event_type = models.CharField(max_length=32)
+    status = models.CharField(max_length=16, blank=True, default='')
+    stage = models.CharField(max_length=32, blank=True, default='')
+    message = models.TextField(blank=True, default='')
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['sequence', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['job', 'sequence'], name='brain_unique_briefing_event_sequence'
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.job_id} event {self.sequence}: {self.event_type}'
+
+    def save(self, *args, **kwargs):
+        if self.pk and not self._state.adding:
+            raise ValidationError('BriefingJobEvent rows are append-only')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('BriefingJobEvent rows are append-only')
+
+
+class BriefingChunk(models.Model):
+    """Durable TTS chunk metadata reserved for the later routed pipeline."""
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'Pending'
+        RUNNING = 'running', 'Running'
+        COMPLETED = 'completed', 'Completed'
+        FAILED = 'failed', 'Failed'
+        CANCELLED = 'cancelled', 'Cancelled'
+
+    job = models.ForeignKey(BriefingJob, on_delete=models.CASCADE, related_name='chunks')
+    ordinal = models.PositiveIntegerField()
+    text = models.TextField()
+    text_sha256 = models.CharField(max_length=64)
+    seed = models.PositiveBigIntegerField(default=generate_chunk_seed)
+    route = models.CharField(max_length=32, blank=True, default='')
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    attempts = models.PositiveIntegerField(default=0)
+    output = models.FileField(upload_to='voice/chunks/', blank=True)
+    duration_seconds = models.FloatField(default=0.0)
+    error_code = models.CharField(max_length=64, blank=True, default='')
+    error_message = models.TextField(blank=True, default='')
+    error_details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['ordinal', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['job', 'ordinal'], name='brain_unique_briefing_chunk_ordinal'
+            ),
+            models.UniqueConstraint(
+                fields=['job', 'seed'], name='brain_unique_briefing_chunk_seed'
+            ),
+            models.CheckConstraint(
+                condition=models.Q(duration_seconds__gte=0),
+                name='brain_briefing_chunk_duration_nonnegative',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.job_id} chunk {self.ordinal} ({self.status})'
 
 
 class BrainLog(TimeStampedModel):

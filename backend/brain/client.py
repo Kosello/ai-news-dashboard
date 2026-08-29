@@ -13,6 +13,8 @@ import requests
 
 from django.conf import settings
 
+from brain.routing import route_plan_request_payload
+
 def read_key_file(path, key):
     """Read one exact KEY=value entry without logging or normalizing the value."""
     try:
@@ -59,7 +61,8 @@ class BrainError(Exception):
 class BrainClient:
     def __init__(self):
         self.base_url = settings.BRAIN_BASE_URL
-        self.model = settings.BRAIN_MODEL
+        self.route_plan = route_plan_request_payload()
+        self.model = self.route_plan['primary']['model']
         self.api_key = settings.BRAIN_API_KEY or resolve_api_key(self.base_url)
         self.ca_cert = getattr(settings, 'BRAIN_CA_CERT', '')
         self.timeout = settings.BRAIN_TIMEOUT
@@ -72,7 +75,7 @@ class BrainClient:
             'Content-Type': 'application/json',
         }
 
-    def chat(self, messages, max_tokens=None, temperature=0.2, retries=3, backoff=2.0):
+    def chat(self, messages, max_tokens=None, temperature=0.2, reasoning_effort='max', retries=3, backoff=2.0):
         """Send a chat completion with retry/backoff. Returns the content string."""
         if not self.api_key:
             raise BrainError('No brain bridge credential found (BRAIN_API_KEY or ~/.hermes/pi-hermes-bridge.env)')
@@ -82,8 +85,9 @@ class BrainClient:
             'messages': messages,
             'temperature': temperature,
             'max_tokens': max_tokens or self.max_tokens,
-            'reasoning_effort': 'max',
+            'reasoning_effort': reasoning_effort,
             'response_format': {'type': 'json_object'},
+            'brain_route_plan': self.route_plan,
         }
 
         last_error = None
@@ -114,7 +118,7 @@ class BrainClient:
 
         raise last_error
 
-    def chat_json(self, system, user, max_tokens=None, stage='classify', story=None, signal=None):
+    def chat_json(self, system, user, max_tokens=None, stage='classify', story=None, signal=None, reasoning_effort='max'):
         """Chat completion that must return a JSON object. Parses and validates.
 
         The model emits a `reasoning` field that consumes part of the token
@@ -134,6 +138,7 @@ class BrainClient:
                     {'role': 'user', 'content': user},
                 ],
                 max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
             )
             parsed = self._parse_json(content)
             if isinstance(parsed, dict):
@@ -157,6 +162,7 @@ class BrainClient:
                 ],
                 max_tokens=max_tokens,
                 temperature=0.0,
+                reasoning_effort=reasoning_effort,
             )
             parsed = self._parse_json(content)
             if isinstance(parsed, dict):

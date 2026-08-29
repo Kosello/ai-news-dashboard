@@ -1,12 +1,8 @@
-"""Workstation TTS service for voice summaries.
+"""Ella-only TTS routing for Signal Desk voice summaries.
 
-Generates speech on the user's RTX workstation (ssh pc) via the
-ai-news-workstation-tts helper, which runs one model in an isolated
-remote process, serializes generation with a workstation lock, copies
-the WAV back with scp, and validates it locally.
-
-The default model is higgs (best daily-digest quality per the
-ai-news-workstation-tts skill); kokoro is the fast fallback.
+The dashboard uses Qwen3-TTS 1.7B Ella on the PC whenever the PC is online.
+If the PC is offline it uses the Jetson Ella engine, and only wakes the PC if
+that fallback fails. A PC woken for a run is shut down when the run closes.
 """
 
 from __future__ import annotations
@@ -20,6 +16,8 @@ import sys
 import tempfile
 import time
 import uuid
+import urllib.parse
+import urllib.request
 import wave
 from pathlib import Path
 
@@ -32,15 +30,59 @@ HELPER = (
     / 'scripts'
     / 'generate_workstation_tts.py'
 )
-DEFAULT_MODEL = 'higgs'
-DAILY_MODEL = os.environ.get('AKS_DAILY_TTS_MODEL', 'ella-v1-06b')
+# Public dashboard profile: all dashboard audio is Ella.
+# The PC uses the established Qwen3-TTS 1.7B Ella LoRA baseline. The adapter
+# is configurable so a freshly approved Ella variant can be selected without
+# changing the routing contract or exposing a credential to the browser.
+DEFAULT_MODEL = 'ella-v1-17b'
+DAILY_MODEL = os.environ.get('AKS_DAILY_TTS_MODEL', DEFAULT_MODEL)
 DEFAULT_LANGUAGE = 'en'
-MAX_SCRIPT_CHARS = 5000
-GENERATION_TIMEOUT = 600  # seconds; includes remote model load + generation
-PC_MODELS = {'higgs', 'kokoro', 'qwen', 'voxcpm', 'orpheus'}
-JETSON_MODELS = {'kate-v1-06b', 'ella-v1-06b'}
-SUPPORTED_MODELS = PC_MODELS | JETSON_MODELS
-JETSON_HOST = os.environ.get('AKS_JETSON_TTS_HOST', 'jetson')
+MAX_SCRIPT_CHARS = 24000
+GENERATION_TIMEOUT = 600  # seconds per individual bounded TTS operation
+PC_MODELS: set[str] = set()
+JETSON_MODELS = {'ella-v1-06b'}
+JETSON_FALLBACK_MODEL = 'ella-v1-06b'
+JETSON_HARNESS_MODELS = {'ella-v1-06b': 'ella'}
+PC_QWEN_PYTHON = '/home/kosello/.venvs/qwen3-tts-venv/bin/python3'
+PC_QWEN_INFER = '/home/kosello/Qwen3-TTS/finetuning/infer_lora_custom_voice.py'
+PC_QWEN_BASE = (
+    '/mnt/ai-models/hf-cache/hub/'
+    'models--Qwen--Qwen3-TTS-12Hz-1.7B-Base/snapshots/'
+    'fd4b254389122332181a7c3db7f27e918eec64e3'
+)
+# Voice identity is independent from host selection. The requested public
+# profile is PC Ella 1.7B; the router uses Ella 0.6B on Jetson as fallback.
+PC_PROFILES = {
+    'ella-v1-17b': {
+        'speaker': 'ella',
+        'adapter': os.environ.get(
+            'AKS_PC_ELLA_ADAPTER_DIR',
+            '/home/kosello/qwen-ella-lora/checkpoint-epoch-9',
+        ),
+    },
+}
+PC_VOICE_PROFILES = PC_PROFILES
+JETSON_VOICE_PROFILES = frozenset(JETSON_MODELS)
+# Jetson's internal fallback profile is not a separately selectable dashboard
+# model. Public generation requests must name the PC Ella profile.
+SUPPORTED_MODELS = set(PC_PROFILES)
+PC_HOST = os.environ.get('AKS_PC_TTS_HOST', '192.168.1.20')
+PC_USER = os.environ.get('AKS_PC_TTS_USER', 'kosello')
+PC_SSH_KEY = os.environ.get('AKS_PC_TTS_SSH_KEY', '/run/secrets/pc-tts-key')
+PC_SSH_KNOWN_HOSTS = os.environ.get('AKS_PC_TTS_KNOWN_HOSTS', '/run/secrets/pc-tts-known-hosts')
+PI_CONTROL_URL = os.environ.get('AKS_PI_PC_CONTROL_URL', 'http://192.168.1.3:40001')
+PI_CONTROL_TOKEN = os.environ.get('AKS_PI_PC_CONTROL_TOKEN', '')
+PI_CONTROL_TOKEN_FILE = os.environ.get('AKS_PI_PC_CONTROL_TOKEN_FILE', '/run/secrets/pi-pc-control-token')
+if not PI_CONTROL_TOKEN and Path(PI_CONTROL_TOKEN_FILE).is_file():
+    PI_CONTROL_TOKEN = Path(PI_CONTROL_TOKEN_FILE).read_text().strip()
+PC_SSH_TIMEOUT = int(os.environ.get('AKS_PC_TTS_SSH_TIMEOUT', '4'))
+JETSON_HOST = os.environ.get('AKS_JETSON_TTS_HOST', '192.168.1.21')
+JETSON_USER = os.environ.get('AKS_JETSON_TTS_USER', 'kosello')
+JETSON_SSH_KEY = os.environ.get('AKS_JETSON_TTS_SSH_KEY', '/run/secrets/jetson-tts-key')
+JETSON_SSH_KNOWN_HOSTS = os.environ.get(
+    'AKS_JETSON_TTS_KNOWN_HOSTS', '/run/secrets/jetson-known-hosts'
+)
+JETSON_SSH_TIMEOUT = int(os.environ.get('AKS_JETSON_TTS_SSH_TIMEOUT', '8'))
 JETSON_HARNESS = os.environ.get(
     'AKS_JETSON_TTS_HARNESS',
     '/home/kosello/tts-test/scripts/run_tts.sh',
@@ -48,15 +90,74 @@ JETSON_HARNESS = os.environ.get(
 JETSON_OUTPUT_DIR = '/home/kosello/tts-test/output'
 JETSON_MAX_AUDIO_LENGTH = int(os.environ.get('AKS_JETSON_TTS_MAX_AUDIO_LENGTH', '360'))
 JETSON_CHUNK_MAX_CHARS = 600
+MAX_WAV_BYTES = int(os.environ.get('AKS_TTS_MAX_WAV_BYTES', str(256 * 1024 * 1024)))
+MAX_WAV_DURATION_SECONDS = int(os.environ.get('AKS_TTS_MAX_WAV_SECONDS', '3600'))
 
 
 class TTSUnavailableError(RuntimeError):
     """Raised when the workstation TTS cannot be reached or fails."""
 
 
+def _pc_ssh_command(*args: str) -> list[str]:
+    return [
+        'ssh', '-T', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={PC_SSH_TIMEOUT}',
+        '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={PC_SSH_KNOWN_HOSTS}', '-i', PC_SSH_KEY,
+        f'{PC_USER}@{PC_HOST}', *args,
+    ]
+
+
+def _jetson_ssh_command(*args: str) -> list[str]:
+    return [
+        'ssh', '-T', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={JETSON_SSH_TIMEOUT}',
+        '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={JETSON_SSH_KNOWN_HOSTS}',
+        '-i', JETSON_SSH_KEY, f'{JETSON_USER}@{JETSON_HOST}', *args,
+    ]
+
+
+def pc_is_available() -> bool:
+    """Return true only when the PC SSH endpoint is reachable now."""
+    if not Path(PC_SSH_KEY).is_file() or not Path(PC_SSH_KNOWN_HOSTS).is_file():
+        return False
+    try:
+        result = subprocess.run(
+            _pc_ssh_command('true'), capture_output=True, text=True,
+            timeout=PC_SSH_TIMEOUT + 1, check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _pi_control(action: str) -> None:
+    """Call the authenticated Pi power-control endpoint."""
+    if not PI_CONTROL_TOKEN:
+        raise TTSUnavailableError('PC power control is not configured')
+    query = urllib.parse.urlencode({'t': PI_CONTROL_TOKEN})
+    with urllib.request.urlopen(f'{PI_CONTROL_URL}/{action}?{query}', timeout=10) as response:
+        if response.status not in (200, 202):
+            raise TTSUnavailableError(f'Pi PC control returned HTTP {response.status}')
+
+
+def wake_pc() -> None:
+    _pi_control('wol_pc')
+
+
+def shutdown_pc() -> None:
+    _pi_control('shutdown_pc')
+
+
+def _wait_for_pc(timeout: int = 180) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pc_is_available():
+            return True
+        time.sleep(5)
+    return False
+
+
 def tts_available() -> bool:
-    """Whether at least one configured local TTS route exists."""
-    return HELPER.is_file() or bool(JETSON_HOST and JETSON_HARNESS)
+    """Whether at least one configured TTS execution route can be attempted."""
+    return bool(JETSON_HOST and JETSON_HARNESS) or HELPER.is_file() or bool(PI_CONTROL_TOKEN) or bool(PC_PROFILES)
 
 
 def _split_jetson_text(text: str, max_chars: int = JETSON_CHUNK_MAX_CHARS) -> list[str]:
@@ -108,11 +209,12 @@ def _split_jetson_text(text: str, max_chars: int = JETSON_CHUNK_MAX_CHARS) -> li
 
 def _build_jetson_remote_command(model: str, name: str) -> list[str]:
     """Build a shell-safe SSH command; narration is supplied through stdin."""
+    harness_model = JETSON_HARNESS_MODELS.get(model, model)
     remote_code = (
         'import subprocess,sys; '
         'model,name,maxlen=sys.argv[1:]; '
         'text=sys.stdin.read(); '
-        f'raise SystemExit(subprocess.run([{json.dumps(JETSON_HARNESS)}, model, text, name, maxlen], check=False).returncode)'
+        f'raise SystemExit(subprocess.run([{json.dumps(JETSON_HARNESS)}, {json.dumps(harness_model)}, text, name, maxlen], check=False).returncode)'
     )
     remote_command = ' '.join([
         'python3',
@@ -122,16 +224,7 @@ def _build_jetson_remote_command(model: str, name: str) -> list[str]:
         shlex.quote(name),
         shlex.quote(str(JETSON_MAX_AUDIO_LENGTH)),
     ])
-    return [
-        'ssh',
-        '-T',
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ConnectTimeout=8',
-        JETSON_HOST,
-        remote_command,
-    ]
+    return _jetson_ssh_command(remote_command)
 
 
 def _build_jetson_cleanup_command(name: str) -> list[str]:
@@ -148,20 +241,15 @@ def _build_jetson_cleanup_command(name: str) -> list[str]:
         shlex.quote(remote_code),
         shlex.quote(name),
     ])
-    return [
-        'ssh',
-        '-T',
-        '-o',
-        'BatchMode=yes',
-        '-o',
-        'ConnectTimeout=8',
-        JETSON_HOST,
-        remote_command,
-    ]
+    return _jetson_ssh_command(remote_command)
 
 
 def _validate_wav(path: Path) -> dict[str, object]:
-    """Read and validate the PCM WAV returned by a TTS engine."""
+    """Read bounded PCM WAV metadata before accepting remote audio."""
+    path = Path(path)
+    size = path.stat().st_size
+    if size <= 44 or size > MAX_WAV_BYTES:
+        raise ValueError(f'WAV size outside allowed bounds: {path}')
     with wave.open(str(path), 'rb') as wav_file:
         channels = wav_file.getnchannels()
         sample_rate = wav_file.getframerate()
@@ -170,48 +258,73 @@ def _validate_wav(path: Path) -> dict[str, object]:
         compression = wav_file.getcomptype()
     if channels < 1 or sample_rate < 1 or frames < 1 or sample_width < 1 or compression != 'NONE':
         raise ValueError(f'Invalid WAV metadata: {path}')
+    expected_audio_bytes = frames * channels * sample_width
+    duration = frames / sample_rate
+    if expected_audio_bytes > size or duration > MAX_WAV_DURATION_SECONDS:
+        raise ValueError(f'WAV metadata exceeds allowed bounds: {path}')
     return {
         'channels': channels,
         'sample_rate': sample_rate,
         'frames': frames,
         'sample_width_bytes': sample_width,
-        'duration_seconds': round(frames / sample_rate, 2),
-        'bytes': path.stat().st_size,
+        'duration_seconds': round(duration, 2),
+        'bytes': size,
     }
 
 
+def _copy_wav_frames(source: wave.Wave_read, target: wave.Wave_write) -> None:
+    remaining = source.getnframes()
+    while remaining:
+        data = source.readframes(min(65536, remaining))
+        if not data:
+            raise ValueError('Truncated WAV frame data')
+        frame_bytes = source.getnchannels() * source.getsampwidth()
+        if len(data) % frame_bytes:
+            raise ValueError('Malformed WAV frame data')
+        copied = len(data) // frame_bytes
+        target.writeframesraw(data)
+        remaining -= copied
+
+
 def _concat_wavs(inputs: list[Path], output: Path) -> dict[str, object]:
-    """Concatenate compatible PCM WAV chunks atomically."""
+    """Concatenate compatible PCM WAV chunks atomically without unbounded RAM."""
     if not inputs:
         raise ValueError('No WAV chunks to concatenate')
-    params = None
-    frames: list[bytes] = []
-    for path in inputs:
-        with wave.open(str(path), 'rb') as wav_file:
-            current = (
-                wav_file.getnchannels(),
-                wav_file.getsampwidth(),
-                wav_file.getframerate(),
-                wav_file.getcomptype(),
-            )
-            if params is None:
-                params = current
-            elif current != params:
-                raise ValueError(f'Incompatible WAV metadata: {path}')
-            frames.append(wav_file.readframes(wav_file.getnframes()))
-    assert params is not None
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(f'.{output.name}.{uuid.uuid4().hex}.part')
+    params = None
     try:
-        with wave.open(str(partial), 'wb') as wav_file:
-            wav_file.setnchannels(params[0])
-            wav_file.setsampwidth(params[1])
-            wav_file.setframerate(params[2])
-            wav_file.writeframes(b''.join(frames))
+        with wave.open(str(partial), 'wb') as target:
+            for path in inputs:
+                _validate_wav(path)
+                with wave.open(str(path), 'rb') as source:
+                    current = (
+                        source.getnchannels(),
+                        source.getsampwidth(),
+                        source.getframerate(),
+                        source.getcomptype(),
+                    )
+                    if params is None:
+                        params = current
+                        target.setnchannels(current[0])
+                        target.setsampwidth(current[1])
+                        target.setframerate(current[2])
+                    elif current != params:
+                        raise ValueError(f'Incompatible WAV metadata: {path}')
+                    _copy_wav_frames(source, target)
+        _validate_wav(partial)
         os.replace(partial, output)
     finally:
         partial.unlink(missing_ok=True)
     return _validate_wav(output)
+
+
+def _build_jetson_scp_command(remote_wav: str, output: Path) -> list[str]:
+    return [
+        'scp', '-q', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={JETSON_SSH_TIMEOUT}',
+        '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={JETSON_SSH_KNOWN_HOSTS}',
+        '-i', JETSON_SSH_KEY, f'{JETSON_USER}@{JETSON_HOST}:{remote_wav}', str(output),
+    ]
 
 
 def _generate_jetson_chunk(text: str, model: str, name: str, output: Path, timeout: int) -> dict[str, object]:
@@ -240,16 +353,7 @@ def _generate_jetson_chunk(text: str, model: str, name: str, output: Path, timeo
             )
 
         copy = subprocess.run(
-            [
-                'scp',
-                '-q',
-                '-o',
-                'BatchMode=yes',
-                '-o',
-                'ConnectTimeout=8',
-                f'{JETSON_HOST}:{remote_wav}',
-                str(output),
-            ],
+            _build_jetson_scp_command(remote_wav, output),
             capture_output=True,
             text=True,
             timeout=60,
@@ -282,18 +386,15 @@ def _generate_jetson_speech(text: str, output: Path, model: str, timeout: int) -
     if not chunks:
         raise TTSUnavailableError('TTS text is empty')
     output.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix='aks-jetson-tts-') as temp_dir:
         chunk_paths: list[Path] = []
         for index, chunk in enumerate(chunks, 1):
-            remaining = int(deadline - time.monotonic())
-            if remaining < 30:
-                raise TTSUnavailableError(
-                    f'Jetson TTS exceeded the {timeout}s total timeout'
-                )
             name = f'aks-tts-{uuid.uuid4().hex}'
             chunk_path = Path(temp_dir) / f'chunk-{index:03d}.wav'
-            _generate_jetson_chunk(chunk, model, name, chunk_path, remaining)
+            # Each persisted pipeline chunk gets its own timeout.  A long
+            # briefing must not consume one global deadline before later
+            # chunks are attempted or resumable.
+            _generate_jetson_chunk(chunk, model, name, chunk_path, timeout)
             chunk_paths.append(chunk_path)
         metadata = _concat_wavs(chunk_paths, output)
     return {
@@ -301,7 +402,264 @@ def _generate_jetson_speech(text: str, output: Path, model: str, timeout: int) -
         'bytes': metadata['bytes'],
         'model': model,
         'host': JETSON_HOST,
+        'route': 'jetson',
     }
+
+
+def _build_pc_remote_command(profile: dict[str, str], remote_output: str, seed: int | None = None) -> list[str]:
+    """Build a secure PC Qwen command; narration travels only on SSH stdin."""
+    resolved_seed = int(seed) if seed is not None else 101
+    remote_code = (
+        'import subprocess,sys; '
+        'text=sys.stdin.read(); output=sys.argv[1]; '
+        f'command=[{PC_QWEN_PYTHON!r}, {PC_QWEN_INFER!r}, '
+        f'"--base_model_path", {PC_QWEN_BASE!r}, '
+        f'"--adapter_path", {profile["adapter"]!r}, '
+        f'"--speaker_name", {profile["speaker"]!r}, '
+        '"--text", text, "--language", "english", '
+        '"--lora_scale", "0.3", "--seed", str(' + str(resolved_seed) + '), '
+        '"--max_new_tokens", "400", "--attn_implementation", "sdpa", '
+        '"--output_wav", output]; '
+        'raise SystemExit(subprocess.run(command, check=False).returncode)'
+    )
+    remote_command = ' '.join([
+        'python3', '-c', shlex.quote(remote_code), shlex.quote(str(remote_output)),
+    ])
+    return _pc_ssh_command(remote_command)
+
+
+def _build_pc_scp_command(remote_output: str, local_output: Path) -> list[str]:
+    """Copy a PC WAV using the same pinned host key as the SSH invocation."""
+    return [
+        'scp', '-q', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={PC_SSH_TIMEOUT}',
+        '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={PC_SSH_KNOWN_HOSTS}',
+        '-i', PC_SSH_KEY, f'{PC_USER}@{PC_HOST}:{remote_output}', str(local_output),
+    ]
+
+
+def _cleanup_pc_remote_output(remote_output: str) -> None:
+    """Best-effort remove a UUID-scoped temporary remote WAV."""
+    remote_code = (
+        'from pathlib import Path; import sys; '
+        'Path(sys.argv[1]).unlink(missing_ok=True)'
+    )
+    remote_command = ' '.join([
+        'python3', '-c', shlex.quote(remote_code), shlex.quote(remote_output),
+    ])
+    try:
+        subprocess.run(
+            _pc_ssh_command(remote_command), capture_output=True, text=True,
+            timeout=PC_SSH_TIMEOUT + 15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _generate_pc_profile_speech(
+    text: str,
+    output: Path,
+    profile: dict[str, str],
+    timeout: int,
+    seed: int | None = None,
+) -> dict[str, object]:
+    """Generate Ella/Kate through the verified remote Qwen runtime on the PC."""
+    output = Path(output).expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    remote_output = f'/tmp/aks-qwen-{uuid.uuid4().hex}.wav'
+    partial = output.with_name(f'.{output.name}.{uuid.uuid4().hex}.part')
+    try:
+        try:
+            generation = subprocess.run(
+                _build_pc_remote_command(profile, remote_output, seed),
+                input=text,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TTSUnavailableError(f'PC Qwen TTS timed out after {timeout}s') from exc
+        except OSError as exc:
+            raise TTSUnavailableError(f'Could not reach PC Qwen TTS: {exc}') from exc
+        if generation.returncode != 0:
+            detail = (generation.stderr or generation.stdout or '').strip()[-500:]
+            raise TTSUnavailableError(f'PC Qwen TTS failed (exit {generation.returncode}): {detail}')
+        try:
+            copied = subprocess.run(
+                _build_pc_scp_command(remote_output, partial),
+                capture_output=True,
+                text=True,
+                timeout=min(timeout, 90),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TTSUnavailableError('Timed out while copying PC Qwen WAV') from exc
+        if copied.returncode != 0:
+            detail = (copied.stderr or copied.stdout or '').strip()[-500:]
+            raise TTSUnavailableError(f'Could not copy PC Qwen WAV: {detail}')
+        try:
+            metadata = _validate_wav(partial)
+        except (OSError, ValueError, wave.Error) as exc:
+            raise TTSUnavailableError(f'PC Qwen returned an invalid WAV: {exc}') from exc
+        os.replace(partial, output)
+        return {
+            'duration_seconds': metadata['duration_seconds'],
+            'bytes': metadata['bytes'],
+            'model': next((name for name, candidate in PC_PROFILES.items() if candidate == profile), DAILY_MODEL),
+            'host': 'pc',
+            'route': 'pc',
+        }
+    finally:
+        partial.unlink(missing_ok=True)
+        _cleanup_pc_remote_output(remote_output)
+
+
+def _generate_profile_with_routing(
+    text: str,
+    output: Path,
+    model: str,
+    timeout: int,
+    seed: int | None = None,
+) -> dict[str, object]:
+    """One-shot profile routing; durable jobs reuse a session across chunks."""
+    with TTSRoutingSession(model, timeout) as session:
+        return session.generate(text, output, timeout=timeout, seed=seed)
+
+
+def _generate_pc_speech(text: str, output: Path, model: str, timeout: int) -> dict:
+    """Generate on the PC through the existing workstation helper."""
+    output = Path(output).expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [sys.executable, str(HELPER), '--model', model, '--text', text,
+         '--output', str(output), '--overwrite', '--timeout', str(timeout)],
+        capture_output=True, text=True, timeout=timeout + 30,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or '').strip()[-500:]
+        raise TTSUnavailableError(f'Workstation TTS failed (exit {proc.returncode}): {detail}')
+    if not output.is_file() or output.stat().st_size <= 44:
+        raise TTSUnavailableError(f'Workstation TTS produced no audio at {output}')
+    duration = 0.0
+    try:
+        for line in (proc.stdout or '').splitlines():
+            if line.strip().startswith('{'):
+                duration = float(json.loads(line)['duration_seconds'])
+                break
+    except (ValueError, TypeError, KeyError):
+        pass
+    if duration <= 0:
+        duration = _validate_wav(output)['duration_seconds']
+    return {'duration_seconds': duration, 'bytes': output.stat().st_size, 'model': model, 'host': PC_HOST}
+
+
+class TTSRoutingSession:
+    """One PC/Jetson decision lifecycle, reusable across durable audio chunks.
+
+    When a run invokes WOL, the user's simple policy is applied literally: the
+    session sends the shutdown command once when it closes.  A PC that was
+    already reachable is never shut down.
+    """
+
+    def __init__(self, model: str, default_timeout: int = GENERATION_TIMEOUT):
+        self.model = model
+        self.default_timeout = default_timeout
+        self.pc_was_online = pc_is_available()
+        self.pc_woken_by_job = False
+        self.route = ""
+        self._preferred_route: str | None = "pc" if self.pc_was_online else None
+        self._closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+    def _generate_pc(self, text: str, output: Path, timeout: int, seed: int | None):
+        if self.model in PC_PROFILES:
+            profile = PC_PROFILES[self.model]
+            if seed is None:
+                return _generate_pc_profile_speech(text, output, profile, timeout)
+            return _generate_pc_profile_speech(text, output, profile, timeout, seed=seed)
+        return _generate_pc_speech(text, output, self.model, timeout)
+
+    def _generate_jetson(self, text: str, output: Path, timeout: int):
+        jetson_model = self.model if self.model in JETSON_MODELS else JETSON_FALLBACK_MODEL
+        return _generate_jetson_speech(text, output, jetson_model, timeout)
+
+    def _decorate(self, result: dict[str, object], route: str) -> dict[str, object]:
+        payload = dict(result)
+        payload['route'] = route
+        payload['pc_was_online'] = self.pc_was_online
+        payload['pc_woken_by_job'] = self.pc_woken_by_job
+        self.route = route
+        return payload
+
+    def generate(
+        self,
+        text: str,
+        output: Path,
+        *,
+        timeout: int | None = None,
+        seed: int | None = None,
+    ) -> dict[str, object]:
+        timeout = int(timeout or self.default_timeout)
+        # Preserve the old direct PC-helper path when a deployment has no
+        # Pi power controller configured at all.
+        if not PI_CONTROL_TOKEN and self.model in PC_MODELS:
+            return self._decorate(self._generate_pc(text, output, timeout, seed), 'pc')
+
+        if self._preferred_route in {'pc', 'wol_pc'}:
+            try:
+                route = 'wol_pc' if self.pc_woken_by_job else 'pc'
+                return self._decorate(self._generate_pc(text, output, timeout, seed), route)
+            except (OSError, subprocess.TimeoutExpired, TTSUnavailableError, ValueError, wave.Error):
+                # A PC that was already on may still fall back to Jetson.  A
+                # WOL-backed PC has already used the fallback and must surface
+                # its PC error rather than repeatedly power-cycle it.
+                if self.pc_woken_by_job:
+                    raise
+                self._preferred_route = None
+
+        try:
+            result = self._generate_jetson(text, output, timeout)
+            self._preferred_route = 'jetson'
+            return self._decorate(result, 'jetson')
+        except (OSError, subprocess.TimeoutExpired, TTSUnavailableError, ValueError, wave.Error) as jetson_error:
+            if self.pc_was_online or not PI_CONTROL_TOKEN:
+                raise jetson_error
+            if not self.pc_woken_by_job:
+                wake_pc()
+                self.pc_woken_by_job = True
+            if not _wait_for_pc():
+                raise TTSUnavailableError('PC did not become reachable after Wake-on-LAN')
+            self._preferred_route = 'wol_pc'
+            return self._decorate(self._generate_pc(text, output, timeout, seed), 'wol_pc')
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        # The explicit requested rule: only a session that issued WOL sends
+        # shutdown.  Existing online PCs are left untouched.
+        if self.pc_woken_by_job:
+            try:
+                shutdown_pc()
+            except Exception:  # noqa: BLE001 - do not mask TTS outcome
+                pass
+
+
+def open_briefing_tts_session(model: str = DAILY_MODEL, timeout: int = GENERATION_TIMEOUT) -> TTSRoutingSession:
+    """Open one route decision for a multi-chunk daily briefing."""
+    return TTSRoutingSession(model, timeout)
+
+
+def _generate_with_routing(text: str, output: Path, model: str, timeout: int) -> dict:
+    """One-shot legacy-model routing; durable jobs reuse a session."""
+    with TTSRoutingSession(model, timeout) as session:
+        return session.generate(text, output, timeout=timeout)
 
 
 def generate_speech(
@@ -310,6 +668,7 @@ def generate_speech(
     model: str = DEFAULT_MODEL,
     language: str = DEFAULT_LANGUAGE,
     timeout: int = GENERATION_TIMEOUT,
+    seed: int | None = None,
 ) -> dict:
     """Generate a WAV for `text` on the configured local TTS host.
 
@@ -328,8 +687,10 @@ def generate_speech(
             f'Unsupported TTS model {model!r}; '
             f'choose from: {", ".join(sorted(SUPPORTED_MODELS))}'
         )
-    if model in JETSON_MODELS:
-        return _generate_jetson_speech(text, output, model, timeout)
+    if model in PC_PROFILES:
+        return _generate_profile_with_routing(text, output, model, timeout, seed=seed)
+    if model in PC_MODELS:
+        return _generate_with_routing(text, output, model, timeout)
     if not tts_available():
         raise TTSUnavailableError(f'Workstation TTS helper not found: {HELPER}')
 

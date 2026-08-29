@@ -6,6 +6,11 @@ from django.conf.urls.static import static
 from django.urls import path
 
 from brain.views import (
+    briefing_job_cancel_view,
+    briefing_job_detail_view,
+    briefing_job_resolve_view,
+    briefing_job_retry_view,
+    briefing_jobs_view,
     ingest_run,
     interests_view,
     queue_view,
@@ -30,6 +35,11 @@ urlpatterns = [
     path('api/settings/', settings_view, name='settings'),
     path('api/interests/', interests_view, name='interests'),
     path('api/queue/', queue_view, name='queue'),
+    path('api/briefing-jobs/', briefing_jobs_view, name='briefing-jobs'),
+    path('api/briefing-jobs/<uuid:job_id>/', briefing_job_detail_view, name='briefing-job-detail'),
+    path('api/briefing-jobs/<uuid:job_id>/retry/', briefing_job_retry_view, name='briefing-job-retry'),
+    path('api/briefing-jobs/<uuid:job_id>/cancel/', briefing_job_cancel_view, name='briefing-job-cancel'),
+    path('api/briefing-jobs/<uuid:job_id>/resolve/', briefing_job_resolve_view, name='briefing-job-resolve'),
     path('api/stream/', stream_view, name='stream'),
     path('api/ingest/run/', ingest_run, name='ingest-run'),
     path('api/voice/', voice_view, name='voice'),

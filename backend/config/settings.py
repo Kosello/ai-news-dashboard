@@ -13,9 +13,15 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get('NEWS_DASHBOARD_SECRET_KEY', 'django-insecure-local-dev-only')
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DJANGO_DEBUG', '0').lower() in {'1', 'true', 'yes', 'on'}
 
-ALLOWED_HOSTS = ['*']
+
+def _csv_env(name, default=''):
+    return [item.strip() for item in os.environ.get(name, default).split(',') if item.strip()]
+
+
+ALLOWED_HOSTS = _csv_env('ALLOWED_HOSTS', 'localhost,127.0.0.1')
+CSRF_TRUSTED_ORIGINS = _csv_env('CSRF_TRUSTED_ORIGINS')
 
 # Application definition
 INSTALLED_APPS = [
@@ -61,11 +67,12 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'config.wsgi.application'
 
-# Database — SQLite for the prototype
+# Database — SQLite for the prototype; production path is supplied by Compose.
+DATABASE_PATH = Path(os.environ.get('DATABASE_PATH', str(BASE_DIR / 'db.sqlite3')))
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'NAME': DATABASE_PATH,
     }
 }
 
@@ -84,12 +91,12 @@ USE_I18N = True
 USE_TZ = True
 
 # Static files
-STATIC_URL = 'static/'
-STATIC_ROOT = BASE_DIR / 'static'
+STATIC_URL = '/static/'
+STATIC_ROOT = Path(os.environ.get('STATIC_ROOT', str(BASE_DIR / 'static')))
 
 # Media (AI-generated thumbnails)
 MEDIA_URL = '/media/'
-MEDIA_ROOT = BASE_DIR / 'media'
+MEDIA_ROOT = Path(os.environ.get('MEDIA_ROOT', str(BASE_DIR / 'media')))
 
 # Email
 MAILERS = {
@@ -98,11 +105,11 @@ MAILERS = {
     },
 }
 
-# ── CORS: allow the Vite dev server ─────────────────────────
-CORS_ALLOWED_ORIGINS = [
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-]
+# ── CORS: allow the Vite dev server and optional deployment origins ────────
+CORS_ALLOWED_ORIGINS = _csv_env(
+    'CORS_ALLOWED_ORIGINS',
+    'http://localhost:5173,http://127.0.0.1:5173',
+)
 
 # ── Brain (Pi Hermes bridge with provider fallbacks) ─────────
 # Provider credentials stay on the Pi. The dashboard authenticates only to the
@@ -114,3 +121,6 @@ BRAIN_CA_CERT = os.environ.get('BRAIN_CA_CERT', str(Path.home() / '.hermes' / 'p
 BRAIN_TIMEOUT = int(os.environ.get('BRAIN_TIMEOUT', '240'))
 BRAIN_MAX_TOKENS = int(os.environ.get('BRAIN_MAX_TOKENS', '1200'))
 BRAIN_RETRIES = int(os.environ.get('BRAIN_RETRIES', '1'))
+
+# Durable daily briefing worker is explicitly enabled only by development Compose.
+BRIEFING_JOBS_ENABLED = os.environ.get('BRIEFING_JOBS_ENABLED', '0').lower() in {'1', 'true', 'yes', 'on'}

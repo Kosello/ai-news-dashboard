@@ -1,5 +1,9 @@
 import { create } from 'zustand'
+import { briefingJobOutcome } from './viewModels/briefingJob.js'
 import {
+  cancelBriefingJob,
+  fetchBriefingJob,
+  fetchBriefingJobs,
   fetchInterests,
   fetchQueue,
   fetchSettings,
@@ -9,6 +13,8 @@ import {
   findMore,
   generateDailyVoice,
   generateStoryVoice,
+  resolveBriefingJob,
+  retryBriefingJob,
   saveSettings,
   sendFeedback,
   teachInterests,
@@ -125,8 +131,10 @@ export const useStore = create((set, get) => ({
     try {
       const settings = await saveSettings(patch)
       set({ settings, settingsSaving: false })
+      return settings
     } catch (error) {
       set({ settingsError: String(error.message || error), settingsSaving: false })
+      return null
     }
   },
 
@@ -236,10 +244,76 @@ export const useStore = create((set, get) => ({
 
   // ── Voice summaries ─────────────────────────────────────────
 
-  voice: null, // { daily, stories: {id: brief} }
+  voice: null, // completed playable audio only
   voiceLoading: false,
   voiceError: null,
   voiceGenerating: false,
+  briefingJobs: [],
+  activeBriefingJob: null,
+
+  loadBriefingJobs: async () => {
+    try {
+      const data = await fetchBriefingJobs()
+      const jobs = Array.isArray(data) ? data : (data?.jobs || data?.results || [])
+      const active = jobs.find((job) => ['queued', 'running', 'retrying'].includes(job.status)) || null
+      set({ briefingJobs: jobs, activeBriefingJob: active, voiceError: null })
+      return jobs
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  refreshBriefingJob: async (id) => {
+    try {
+      const job = await fetchBriefingJob(id)
+      set((state) => ({
+        activeBriefingJob: ['queued', 'running', 'retrying', 'failed'].includes(job.status) ? job : null,
+        briefingJobs: [job, ...state.briefingJobs.filter((item) => String(item.id) !== String(job.id))],
+        voiceError: job.status === 'failed' ? (job.error_message || 'Briefing generation failed.') : null,
+      }))
+      if (job.status === 'completed') await get().loadVoice()
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  retryBriefing: async (id) => {
+    try {
+      const job = await retryBriefingJob(id)
+      set({ activeBriefingJob: job, voiceGenerating: true, voiceError: null })
+      await get().loadBriefingJobs()
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  cancelBriefing: async (id) => {
+    try {
+      const job = await cancelBriefingJob(id)
+      set({ activeBriefingJob: null, voiceGenerating: false })
+      await get().loadBriefingJobs()
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  resolveBriefing: async (id, action = 'self_heal') => {
+    try {
+      const job = await resolveBriefingJob(id, action)
+      set({ activeBriefingJob: job, voiceGenerating: true, voiceError: null })
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
 
   loadVoice: async () => {
     try {
@@ -252,28 +326,43 @@ export const useStore = create((set, get) => ({
     }
   },
 
-  generateVoice: async (kind, id = null) => {
+  generateVoice: async (kind, id = null, options = {}) => {
     set({ voiceGenerating: true, voiceError: null })
     try {
+      let generated
       if (kind === 'daily') {
-        const daily = await generateDailyVoice()
+        generated = await generateDailyVoice(options.minutes || 15, options.refresh !== false)
         set((state) => ({
-          voice: { ...(state.voice || { stories: {} }), daily },
+          activeBriefingJob: generated,
+          briefingJobs: [generated, ...state.briefingJobs.filter((job) => String(job.id) !== String(generated.id))],
+          voiceGenerating: ['queued', 'running', 'retrying'].includes(generated.status),
         }))
+        let completedJob = generated
+        while (briefingJobOutcome(completedJob).state === 'pending') {
+          await new Promise((resolve) => setTimeout(resolve, 3000))
+          completedJob = await get().refreshBriefingJob(generated.id)
+          if (!completedJob) throw new Error('The briefing job status could not be read.')
+        }
+        const outcome = briefingJobOutcome(completedJob)
+        if (outcome.state === 'failed') throw new Error(outcome.message)
+        const latestVoice = get().voice || await get().loadVoice()
+        generated = latestVoice?.daily || null
+        if (!generated?.audio_url) throw new Error('The completed briefing did not include audio.')
+        set({ voiceGenerating: false })
       } else {
-        const brief = await generateStoryVoice(id)
+        generated = await generateStoryVoice(id)
         set((state) => ({
           voice: {
             ...(state.voice || { daily: null }),
-            stories: { ...(state.voice?.stories || {}), [id]: brief },
+            stories: { ...(state.voice?.stories || {}), [id]: generated },
           },
         }))
       }
-      set({ voiceGenerating: false })
-      return true
+      if (kind !== 'daily') set({ voiceGenerating: false })
+      return generated
     } catch (error) {
       set({ voiceError: String(error.message || error), voiceGenerating: false })
-      return false
+      return null
     }
   },
 }))

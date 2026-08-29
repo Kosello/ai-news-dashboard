@@ -5,8 +5,19 @@ const API_BASE = '/api'
 
 async function request(path, options) {
   const response = await fetch(`${API_BASE}${path}`, options)
-  if (!response.ok) throw new Error(`API ${response.status}: ${path}`)
-  return response.json()
+  let data = null
+  try {
+    data = await response.json()
+  } catch {
+    data = null
+  }
+  if (!response.ok) {
+    const error = new Error(data?.detail || `API ${response.status}: ${path}`)
+    error.status = response.status
+    error.data = data
+    throw error
+  }
+  return data
 }
 
 export function fetchStories(params = {}) {
@@ -81,8 +92,40 @@ export function fetchVoice() {
   return request('/voice/')
 }
 
-export function generateDailyVoice() {
-  return request('/voice/', { method: 'POST' })
+export function generateDailyVoice(minutes = 15, refresh = true) {
+  return createBriefingJob(minutes, refresh)
+}
+
+export function fetchBriefingJobs() {
+  return request('/briefing-jobs/')
+}
+
+export function fetchBriefingJob(id) {
+  return request(`/briefing-jobs/${id}/`)
+}
+
+export function createBriefingJob(minutes = 15, refresh = true) {
+  return request('/briefing-jobs/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requested_minutes: minutes, minutes, refresh }),
+  })
+}
+
+export function retryBriefingJob(id) {
+  return request(`/briefing-jobs/${id}/retry/`, { method: 'POST' })
+}
+
+export function cancelBriefingJob(id) {
+  return request(`/briefing-jobs/${id}/cancel/`, { method: 'POST' })
+}
+
+export function resolveBriefingJob(id, action = 'self_heal') {
+  return request(`/briefing-jobs/${id}/resolve/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  })
 }
 
 export function generateStoryVoice(id) {

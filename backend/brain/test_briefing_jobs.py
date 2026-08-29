@@ -1,0 +1,268 @@
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.contrib import admin
+from django.core.exceptions import ValidationError
+from django.core.management import call_command
+from django.db import IntegrityError, transaction
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from brain.briefing_jobs import (
+    acquire_worker_lease,
+    claim_next_job,
+    recover_stale_jobs,
+    transition_job,
+)
+from brain.models import BriefingChunk, BriefingJob, BriefingJobEvent, VoiceSummary
+
+
+class BriefingJobModelTests(TestCase):
+    def test_defaults_choices_and_deterministic_ordering(self):
+        later = BriefingJob.objects.create(
+            requested_minutes=30,
+            idempotency_key='later',
+        )
+        earlier = BriefingJob.objects.create(
+            requested_minutes=2,
+            idempotency_key='earlier',
+        )
+        BriefingJob.objects.filter(pk=later.pk).update(
+            requested_at=timezone.now() + timedelta(minutes=1)
+        )
+
+        self.assertEqual(list(BriefingJob.objects.values_list('pk', flat=True)), [earlier.pk, later.pk])
+        self.assertEqual(earlier.kind, BriefingJob.Kind.DAILY)
+        self.assertEqual(earlier.status, BriefingJob.Status.QUEUED)
+        self.assertEqual(earlier.stage, BriefingJob.Stage.QUEUED)
+        self.assertEqual([choice.value for choice in BriefingJob.RequestedMinutes], [2, 5, 15, 30])
+
+    def test_active_idempotency_key_is_unique_but_terminal_key_can_be_reused(self):
+        BriefingJob.objects.create(idempotency_key='same', status=BriefingJob.Status.QUEUED)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BriefingJob.objects.create(idempotency_key='same', status=BriefingJob.Status.RUNNING)
+
+        BriefingJob.objects.filter(idempotency_key='same').update(status=BriefingJob.Status.FAILED)
+        replacement = BriefingJob.objects.create(idempotency_key='same')
+        self.assertIsNotNone(replacement.pk)
+
+    def test_event_and_chunk_ordering_and_constraints(self):
+        job = BriefingJob.objects.create(idempotency_key='ordered')
+        second = BriefingJobEvent.objects.create(job=job, event_type='stage', sequence=2)
+        first = BriefingJobEvent.objects.create(job=job, event_type='created', sequence=1)
+        self.assertEqual(list(job.events.all()), [first, second])
+
+        chunk_one = BriefingChunk.objects.create(
+            job=job, ordinal=1, text='second', text_sha256='b' * 64
+        )
+        chunk_zero = BriefingChunk.objects.create(
+            job=job, ordinal=0, text='first', text_sha256='a' * 64
+        )
+        self.assertEqual(list(job.chunks.all()), [chunk_zero, chunk_one])
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BriefingChunk.objects.create(
+                job=job, ordinal=0, text='duplicate', text_sha256='c' * 64
+            )
+
+    def test_chunk_default_seeds_are_distinct_within_a_job(self):
+        job = BriefingJob.objects.create(idempotency_key='unique-seeds')
+        first = BriefingChunk.objects.create(job=job, ordinal=0, text='one', text_sha256='1' * 64)
+        second = BriefingChunk.objects.create(job=job, ordinal=1, text='two', text_sha256='2' * 64)
+
+        self.assertGreater(first.seed, 0)
+        self.assertGreater(second.seed, 0)
+        self.assertNotEqual(first.seed, second.seed)
+
+    def test_event_history_cannot_be_changed_or_deleted_after_creation(self):
+        job = BriefingJob.objects.create(idempotency_key='immutable-events')
+        event = BriefingJobEvent.objects.create(job=job, event_type='created', sequence=1)
+
+        event.message = 'rewritten'
+        with self.assertRaises(ValidationError):
+            event.save()
+        with self.assertRaises(ValidationError):
+            event.delete()
+        with self.assertRaises(ValidationError):
+            BriefingJobEvent.objects.filter(pk=event.pk).update(message='bulk rewrite')
+        with self.assertRaises(ValidationError):
+            BriefingJobEvent.objects.filter(pk=event.pk).delete()
+
+    def test_stage_enum_exposes_explicit_resumable_pipeline_stages(self):
+        stages = {choice.value for choice in BriefingJob.Stage}
+        self.assertTrue({
+            'queued', 'refreshing', 'selecting', 'composing', 'tts_planning',
+            'tts_generating', 'validating', 'publishing', 'completed', 'failed', 'cancelled',
+        }.issubset(stages))
+
+    def test_job_models_are_registered_in_admin(self):
+        self.assertTrue(admin.site.is_registered(BriefingJob))
+        self.assertTrue(admin.site.is_registered(BriefingJobEvent))
+        self.assertTrue(admin.site.is_registered(BriefingChunk))
+
+
+class BriefingQueueTests(TestCase):
+    def test_claim_is_fifo_and_uses_conditional_state_change(self):
+        first = BriefingJob.objects.create(idempotency_key='first')
+        second = BriefingJob.objects.create(idempotency_key='second')
+
+        claimed = claim_next_job()
+
+        self.assertEqual(claimed.pk, first.pk)
+        claimed.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(claimed.status, BriefingJob.Status.RUNNING)
+        self.assertIsNotNone(claimed.started_at)
+        self.assertEqual(second.status, BriefingJob.Status.QUEUED)
+        self.assertEqual(claimed.events.get().event_type, 'claimed')
+
+    def test_claim_refuses_a_second_worker_while_first_lease_is_active(self):
+        first = BriefingJob.objects.create(idempotency_key='single-worker-first')
+        BriefingJob.objects.create(idempotency_key='single-worker-second')
+
+        self.assertEqual(claim_next_job('worker-a').pk, first.pk)
+        self.assertIsNone(claim_next_job('worker-b'))
+
+    def test_active_worker_lease_prevents_live_work_from_being_recovered(self):
+        job = BriefingJob.objects.create(
+            idempotency_key='lease-protected',
+            status=BriefingJob.Status.RUNNING,
+            worker_id='worker-live',
+            started_at=timezone.now() - timedelta(hours=2),
+            heartbeat_at=timezone.now() - timedelta(hours=2),
+        )
+        self.assertTrue(acquire_worker_lease('worker-live'))
+
+        self.assertEqual(recover_stale_jobs(stale_after=timedelta(minutes=1)), 0)
+        job.refresh_from_db()
+        self.assertEqual(job.status, BriefingJob.Status.RUNNING)
+
+    def test_cancelled_job_cannot_be_overwritten_by_worker_transition(self):
+        job = BriefingJob.objects.create(
+            idempotency_key='cancel-terminal',
+            status=BriefingJob.Status.CANCELLED,
+            stage=BriefingJob.Stage.CANCELLED,
+        )
+        changed = transition_job(
+            job.pk,
+            status=BriefingJob.Status.FAILED,
+            stage=BriefingJob.Stage.FAILED,
+            worker_id='obsolete-worker',
+            expected_statuses=[BriefingJob.Status.RUNNING],
+            event_type='failed',
+        )
+        self.assertIsNone(changed)
+        job.refresh_from_db()
+        self.assertEqual(job.status, BriefingJob.Status.CANCELLED)
+        self.assertEqual(job.stage, BriefingJob.Stage.CANCELLED)
+
+    def test_stale_running_job_is_recovered_as_retrying(self):
+        stale = BriefingJob.objects.create(
+            idempotency_key='stale',
+            status=BriefingJob.Status.RUNNING,
+            started_at=timezone.now() - timedelta(hours=2),
+        )
+        fresh = BriefingJob.objects.create(
+            idempotency_key='fresh-running',
+            status=BriefingJob.Status.RUNNING,
+            started_at=timezone.now(),
+        )
+
+        recovered = recover_stale_jobs(stale_after=timedelta(minutes=30))
+
+        stale.refresh_from_db()
+        fresh.refresh_from_db()
+        self.assertEqual(recovered, 1)
+        self.assertEqual(stale.status, BriefingJob.Status.RETRYING)
+        self.assertEqual(stale.retry_count, 1)
+        self.assertTrue(stale.retryable)
+        self.assertEqual(stale.events.get().event_type, 'stale_recovered')
+        self.assertEqual(fresh.status, BriefingJob.Status.RUNNING)
+
+
+@override_settings(BRIEFING_JOBS_ENABLED=True)
+class BriefingJobAPITests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+    def test_post_returns_202_and_reuses_equivalent_active_job(self):
+        first = self.client.post(
+            '/api/briefing-jobs/', {'minutes': 5, 'refresh': False}, format='json'
+        )
+        second = self.client.post(
+            '/api/briefing-jobs/', {'minutes': 5, 'refresh': False}, format='json'
+        )
+
+        self.assertEqual(first.status_code, 202)
+        self.assertEqual(second.status_code, 202)
+        self.assertEqual(first.data['id'], second.data['id'])
+        self.assertFalse(first.data['reused'])
+        self.assertTrue(second.data['reused'])
+        self.assertEqual(BriefingJob.objects.count(), 1)
+
+    @patch('brain.views.run_ingest')
+    @patch('brain.voice.generate_daily_summary')
+    def test_voice_post_delegates_to_job_creation_without_generating(self, generate, ingest):
+        response = self.client.post(
+            '/api/voice/', {'minutes': 15, 'refresh': True}, format='json'
+        )
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.data['status'], BriefingJob.Status.QUEUED)
+        self.assertEqual(BriefingJob.objects.count(), 1)
+        generate.assert_not_called()
+
+    def test_collection_and_detail_return_queue_contract(self):
+        job = BriefingJob.objects.create(idempotency_key='payload-contract')
+
+        collection = self.client.get('/api/briefing-jobs/')
+        detail = self.client.get(f'/api/briefing-jobs/{job.pk}/')
+
+        self.assertEqual(collection.status_code, 200)
+        self.assertEqual(collection.data['jobs'][0]['id'], str(job.pk))
+        self.assertEqual(collection.data['jobs'][0]['queue_position'], 1)
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.data['requested_minutes'], 15)
+        self.assertIn('available_actions', detail.data)
+
+    def test_cancel_retry_and_guarded_self_heal_transitions(self):
+        active = BriefingJob.objects.create(idempotency_key='cancel-active')
+        cancelled = self.client.post(f'/api/briefing-jobs/{active.pk}/cancel/', {}, format='json')
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.data['status'], BriefingJob.Status.CANCELLED)
+
+        failed = BriefingJob.objects.create(
+            idempotency_key='retry-failed',
+            status=BriefingJob.Status.FAILED,
+            stage=BriefingJob.Stage.FAILED,
+            retryable=True,
+        )
+        resolved = self.client.post(
+            f'/api/briefing-jobs/{failed.pk}/resolve/', {'action': 'self_heal'}, format='json'
+        )
+        self.assertEqual(resolved.status_code, 200)
+        self.assertEqual(resolved.data['status'], BriefingJob.Status.RETRYING)
+        self.assertEqual(resolved.data['retry_count'], 1)
+
+        not_retryable = BriefingJob.objects.create(
+            idempotency_key='no-retry',
+            status=BriefingJob.Status.FAILED,
+            stage=BriefingJob.Stage.FAILED,
+            retryable=False,
+        )
+        blocked = self.client.post(
+            f'/api/briefing-jobs/{not_retryable.pk}/resolve/', {'action': 'self_heal'}, format='json'
+        )
+        self.assertEqual(blocked.status_code, 409)
+
+
+@override_settings(BRIEFING_JOBS_ENABLED=False)
+class BriefingJobFeatureScopeTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+    def test_durable_job_endpoints_and_voice_post_are_dev_opt_in(self):
+        jobs = self.client.post('/api/briefing-jobs/', {'minutes': 2}, format='json')
+        voice = self.client.post('/api/voice/', {'minutes': 2}, format='json')
+        self.assertEqual(jobs.status_code, 404)
+        self.assertEqual(voice.status_code, 404)

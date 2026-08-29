@@ -27,11 +27,19 @@ from ingest.pipeline import personal_signal_score
 logger = logging.getLogger(__name__)
 
 DAILY_TOP_N = 4
-DAILY_MAX_CHARS = 5000
+DAILY_MAX_CHARS = 18000
 DAILY_TARGET_MIN_WORDS = 360
 DAILY_TARGET_MAX_WORDS = 420
 DAILY_FALLBACK_HOURS = 48
 STORY_MAX_CHARS = 1200
+
+BRIEFING_PROFILES = {
+    2: {'label': 'Around 2 min', 'min_words': 180, 'max_words': 260, 'story_limit': 3},
+    5: {'label': 'Around 5 min', 'min_words': 450, 'max_words': 650, 'story_limit': 6},
+    15: {'label': 'Around 15 min', 'min_words': 1200, 'max_words': 1700, 'story_limit': 10},
+    30: {'label': 'Around 30 min', 'min_words': 2500, 'max_words': 3300, 'story_limit': 16},
+}
+DENSE_FEED_THRESHOLD = 10
 
 DAILY_SYSTEM = (
     'You write short spoken news briefings for a voice assistant. '
@@ -85,6 +93,7 @@ def _compose(brain, system, user, max_tokens, stage, story=None):
         max_tokens=max_tokens,
         stage=stage,
         story=story,
+        reasoning_effort='medium',
     )
     script = (result.get('script') or '').strip()
     if not script:
@@ -92,37 +101,91 @@ def _compose(brain, system, user, max_tokens, stage, story=None):
     return script
 
 
-def _top_stories(limit=DAILY_TOP_N):
-    """The current day's stories, with a bounded recent fallback."""
+def _previous_briefing_story_ids():
+    """Story IDs used by the latest daily briefing, if any."""
+    previous = VoiceSummary.objects.filter(kind=VoiceSummary.Kind.DAILY).order_by('-created_at').first()
+    return set(previous.story_ids or []) if previous else set()
+
+
+def _candidate_stories():
+    """Fresh approved stories, excluding stories already in the latest briefing."""
     today = timezone.localdate()
+    previous_ids = _previous_briefing_story_ids()
     stories = list(
         Story.objects.prefetch_related('signals')
         .filter(published_at__date=today)
+        .exclude(pk__in=previous_ids)
     )
-    if len(stories) < limit:
-        cutoff = timezone.now() - timedelta(hours=DAILY_FALLBACK_HOURS)
+    cutoff = timezone.now() - timedelta(hours=DAILY_FALLBACK_HOURS)
+    if len(stories) < max(profile['story_limit'] for profile in BRIEFING_PROFILES.values()):
         existing_ids = {story.pk for story in stories}
         fallback = list(
             Story.objects.prefetch_related('signals')
             .filter(published_at__gte=cutoff)
-            .exclude(pk__in=existing_ids)
+            .exclude(pk__in=previous_ids | existing_ids)
         )
         stories.extend(fallback)
     stories.sort(key=personal_signal_score, reverse=True)
-    return stories[:limit]
+    return stories
 
 
-def compose_daily_script(brain=None):
-    """Brain-written spoken briefing for the day's top stories."""
+def briefing_options(stories=None):
+    """Return selectable approximate lengths and dense-feed recommendation."""
+    stories = list(stories) if stories is not None else _candidate_stories()
+    dense = len(stories) >= DENSE_FEED_THRESHOLD
+    return {
+        'options': [
+            {'minutes': minutes, 'label': profile['label'], 'highlighted': minutes == 30 and dense}
+            for minutes, profile in BRIEFING_PROFILES.items()
+        ],
+        'dense': dense,
+        'fresh_story_count': len(stories),
+        'recommended_minutes': 30 if dense else 15,
+    }
+
+
+def _top_stories(limit=DAILY_TOP_N, minutes=None):
+    """Fresh stories sized for the requested approximate briefing length."""
+    if minutes is not None:
+        try:
+            minutes = int(minutes)
+        except (TypeError, ValueError):
+            minutes = 15
+        profile = BRIEFING_PROFILES.get(minutes, BRIEFING_PROFILES[15])
+        limit = profile['story_limit']
+    return _candidate_stories()[:limit]
+
+
+def _daily_user(minutes):
+    profile = BRIEFING_PROFILES.get(minutes, BRIEFING_PROFILES[15])
+    return (
+        f'Write an approximately {minutes}-minute spoken briefing for today\'s AI news. '
+        f'Aim for {profile["min_words"]} to {profile["max_words"]} words. The previous standard was a two-to-three-minute briefing at {DAILY_TARGET_MIN_WORDS} to {DAILY_TARGET_MAX_WORDS} words; '
+        'with a short introduction, one useful paragraph per story, and a brief close. '
+        'Plain spoken language, no markdown, no URLs, no symbols. '
+        'Spell out numbers and model names the way they are pronounced.\n\n'
+        'Stories:\n{stories}\n\n'
+        'JSON: {{"script": "..."}}'
+    )
+
+
+def compose_daily_script(brain=None, minutes=15):
+    """Brain-written spoken briefing for the requested approximate length."""
     brain = brain or BrainClient()
-    stories = _top_stories()
+    try:
+        minutes = int(minutes)
+    except (TypeError, ValueError):
+        minutes = 15
+    profile = BRIEFING_PROFILES.get(minutes, BRIEFING_PROFILES[15])
+    minutes = minutes if minutes in BRIEFING_PROFILES else 15
+    stories = _top_stories(limit=profile['story_limit'], minutes=minutes)
     if not stories:
-        raise BrainError('No stories available to summarize')
+        raise BrainError('No fresh stories available to summarize')
     script = _compose(
         brain,
         DAILY_SYSTEM,
-        DAILY_USER.format(stories=_story_lines(stories)),
-        max_tokens=1200,
+        _daily_user(minutes).format(stories=_story_lines(stories)),
+        max_tokens=max(1200, profile['max_words'] * 2),
         stage='voice_daily',
     )
     if len(script) > DAILY_MAX_CHARS:
@@ -159,19 +222,15 @@ def _save_audio(summary, script, model=DEFAULT_MODEL):
     return summary
 
 
-def generate_daily_summary(brain=None, model=DAILY_MODEL):
-    """Compose + generate today's daily voice briefing.
-
-    Replaces any previous daily summary (one per day). Returns the
-    VoiceSummary row, or raises BrainError / TTSUnavailableError.
-    """
+def generate_daily_summary(brain=None, model=DAILY_MODEL, minutes=15):
+    """Compose + generate a new daily voice briefing."""
     if not tts_available():
         raise TTSUnavailableError('Local TTS stack is not available on this machine')
 
-    script, stories = compose_daily_script(brain)
+    script, stories = compose_daily_script(brain, minutes=minutes)
     summary = VoiceSummary.objects.create(
         kind=VoiceSummary.Kind.DAILY,
-        title=f'Daily briefing · {timezone.localdate().isoformat()}',
+        title=f'Briefing · around {int(minutes)} min · {timezone.localdate().isoformat()}',
         script=script,
         story_ids=[s.pk for s in stories],
     )
@@ -180,16 +239,15 @@ def generate_daily_summary(brain=None, model=DAILY_MODEL):
     except Exception:
         summary.delete()
         raise
-    # Keep only the latest daily summary.
-    VoiceSummary.objects.filter(kind=VoiceSummary.Kind.DAILY).exclude(pk=summary.pk).delete()
     return summary
 
 
 def generate_story_summary(story, brain=None, model=DEFAULT_MODEL):
-    """Compose + generate a short spoken brief for one story.
+    """Compose + generate a new short spoken brief for one story.
 
-    Replaces any previous story brief for the same story. Returns the
-    VoiceSummary row, or raises BrainError / TTSUnavailableError.
+    Every successful generation is retained so the player can expose previous
+    versions in the audio archive. Returns the new VoiceSummary row, or raises
+    BrainError / TTSUnavailableError.
     """
     if not tts_available():
         raise TTSUnavailableError('Local TTS stack is not available on this machine')
@@ -207,7 +265,4 @@ def generate_story_summary(story, brain=None, model=DEFAULT_MODEL):
     except Exception:
         summary.delete()
         raise
-    VoiceSummary.objects.filter(
-        kind=VoiceSummary.Kind.STORY, story=story
-    ).exclude(pk=summary.pk).delete()
     return summary

@@ -1,6 +1,7 @@
 """API views for the AI Knowledge Space."""
 
 import json
+import logging
 import threading
 from pathlib import Path
 
@@ -8,9 +9,17 @@ from django.db.models import Q
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from brain.models import Setting, Story
+from brain.models import CurationRouteOption, Setting, Story
+from brain.routing import (
+    get_curation_settings,
+    make_route_key,
+    save_curation_selection,
+    validate_model_id,
+)
 from brain.serializers import StorySerializer
 from ingest.pipeline import personal_signal_score, run_ingest
+
+logger = logging.getLogger(__name__)
 
 
 @api_view(['GET'])
@@ -85,6 +94,7 @@ def _settings_payload():
         'youtube_search_max_queries': _read_bounded_setting('youtube_search_max_queries', 6, 1, 12),
         'youtube_search_results_per_query': _read_bounded_setting('youtube_search_results_per_query', 5, 1, 10),
         'source_blacklist': Setting.get('source_blacklist', ''),
+        'curation': get_curation_settings(),
         'signal_formula': {
             'formula': 'signal = importance × e^(−age / half_life)',
             'half_lives': {'slow': '96h (4d)', 'medium': '48h (2d)', 'fast': '24h (1d)', 'very_fast': '12h (12h)'},
@@ -109,13 +119,86 @@ def _read_bounded_setting(key, default, minimum, maximum):
     return max(minimum, min(maximum, value))
 
 
+def _handle_curation_option(data):
+    """Create or update route metadata; credentials never enter this payload."""
+    payload = data.get('curation_option') or {}
+    if not isinstance(payload, dict):
+        raise ValueError('curation_option must be an object')
+    action = payload.get('action', 'create')
+    provider_choices = dict(CurationRouteOption.Provider.choices)
+
+    if action == 'create':
+        label = str(payload.get('label') or '').strip()
+        provider = str(payload.get('provider') or '').strip()
+        model = validate_model_id(payload.get('model'))
+        if not label or len(label) > 120:
+            raise ValueError('label must contain 1-120 characters')
+        if provider not in provider_choices:
+            raise ValueError(f'provider must be one of: {", ".join(provider_choices)}')
+        key = str(payload.get('key') or make_route_key(label, model)).strip().lower()
+        if not key or len(key) > 64 or not key.replace('-', '').isalnum() or not key[0].isalnum():
+            raise ValueError('key must contain 1-64 lowercase letters, numbers, or hyphens')
+        if CurationRouteOption.objects.filter(key=key).exists():
+            raise ValueError(f'curation option already exists: {key}')
+        CurationRouteOption.objects.create(
+            key=key,
+            label=label,
+            provider=provider,
+            model=model,
+            enabled=bool(payload.get('enabled', True)),
+            built_in=False,
+        )
+        return
+
+    key = str(payload.get('key') or '').strip()
+    try:
+        option = CurationRouteOption.objects.get(key=key)
+    except CurationRouteOption.DoesNotExist as exc:
+        raise ValueError(f'curation option not found: {key}') from exc
+
+    if action not in {'update', 'toggle'}:
+        raise ValueError('curation_option action must be create, update, or toggle')
+    if 'label' in payload:
+        label = str(payload.get('label') or '').strip()
+        if not label or len(label) > 120:
+            raise ValueError('label must contain 1-120 characters')
+        option.label = label
+    if 'provider' in payload:
+        provider = str(payload.get('provider') or '').strip()
+        if provider not in provider_choices:
+            raise ValueError(f'provider must be one of: {", ".join(provider_choices)}')
+        option.provider = provider
+    if 'model' in payload:
+        option.model = validate_model_id(payload.get('model'))
+    if action == 'toggle' or 'enabled' in payload:
+        enabled = bool(payload.get('enabled'))
+        if not enabled:
+            active = get_curation_settings()
+            active_keys = {active['primary']['key'], *(item['key'] for item in active['fallbacks'])}
+            if option.key in active_keys:
+                raise ValueError('select a different route before disabling the active option')
+        option.enabled = enabled
+    option.save()
+
+
 @api_view(['GET', 'POST'])
 def settings_view(request):
-    """Read or update dashboard settings (moderation mode, source toggles, blacklist)."""
+    """Read or update dashboard, source, and curation route settings."""
     if request.method == 'GET':
         return Response(_settings_payload())
 
     data = request.data or {}
+    try:
+        if 'curation_option' in data:
+            _handle_curation_option(data)
+        if 'curation' in data:
+            curation = data['curation'] or {}
+            if not isinstance(curation, dict):
+                raise ValueError('curation must be an object')
+            save_curation_selection(curation.get('primary'), curation.get('fallbacks', []))
+    except ValueError as exc:
+        return Response({'detail': str(exc)}, status=400)
+
     if 'moderation_mode' in data:
         mode = data['moderation_mode']
         if mode not in dict(Setting.ModerationMode.choices):
@@ -330,31 +413,260 @@ def story_find_more(request, pk):
 
 
 @api_view(['GET', 'POST'])
-def voice_view(request):
-    """Voice summaries: the daily briefing + per-story briefs.
+def briefing_jobs_view(request):
+    """List or enqueue durable daily briefing jobs."""
+    from brain.briefing_jobs import create_briefing_job, job_payload
+    from brain.models import BriefingJob
 
-    GET  — latest daily summary + all story briefs (audio URLs).
-    POST — generate the daily briefing now (header button).
+    if request.method == 'GET':
+        jobs = BriefingJob.objects.prefetch_related('events').order_by('-requested_at')[:20]
+        return Response({'jobs': [job_payload(job) for job in jobs]})
+
+    data = request.data or {}
+    try:
+        minutes = int(data.get('requested_minutes', data.get('minutes', 15)))
+    except (TypeError, ValueError):
+        return Response({'detail': 'minutes must be one of 2, 5, 15 or 30'}, status=400)
+    refresh = data.get('refresh', True)
+    if not isinstance(refresh, bool):
+        refresh = str(refresh).strip().lower() not in {'0', 'false', 'no', 'off'}
+    key = request.headers.get('Idempotency-Key', '')
+    try:
+        job, reused = create_briefing_job(minutes, refresh, key)
+    except ValueError as exc:
+        return Response({'detail': str(exc)}, status=400)
+    payload = job_payload(job)
+    payload['reused'] = reused
+    return Response(payload, status=202)
+
+
+@api_view(['GET'])
+def briefing_job_detail_view(request, pk):
+    from brain.briefing_jobs import job_payload
+    from brain.models import BriefingJob
+
+    try:
+        job = BriefingJob.objects.prefetch_related('events').get(pk=pk)
+    except BriefingJob.DoesNotExist:
+        return Response({'detail': 'Not found.'}, status=404)
+    return Response(job_payload(job))
+
+
+@api_view(['POST'])
+def briefing_job_retry_view(request, pk):
+    from brain.briefing_jobs import append_job_event, job_payload
+    from brain.models import BriefingJob
+
+    try:
+        job = BriefingJob.objects.get(pk=pk)
+    except BriefingJob.DoesNotExist:
+        return Response({'detail': 'Not found.'}, status=404)
+    if job.status not in (BriefingJob.Status.FAILED, BriefingJob.Status.CANCELLED):
+        return Response({'detail': 'Only failed or cancelled jobs can be retried.'}, status=409)
+    job.status = BriefingJob.Status.RETRYING
+    job.stage = BriefingJob.Stage.QUEUED
+    job.started_at = None
+    job.completed_at = None
+    job.error_code = ''
+    job.error_message = ''
+    job.retryable = False
+    job.retry_count += 1
+    job.save()
+    append_job_event(job, 'retry_requested', 'Briefing job queued for retry')
+    return Response(job_payload(job), status=202)
+
+
+@api_view(['POST'])
+def briefing_job_cancel_view(request, pk):
+    from brain.briefing_jobs import append_job_event, job_payload
+    from brain.models import BriefingJob
+    from django.utils import timezone
+
+    try:
+        job = BriefingJob.objects.get(pk=pk)
+    except BriefingJob.DoesNotExist:
+        return Response({'detail': 'Not found.'}, status=404)
+    if job.status not in BriefingJob.ACTIVE_STATUSES:
+        return Response(job_payload(job), status=200)
+    job.status = BriefingJob.Status.CANCELLED
+    job.stage = BriefingJob.Stage.CANCELLED
+    job.completed_at = timezone.now()
+    job.save()
+    append_job_event(job, 'cancelled', 'Briefing job cancelled by the user')
+    return Response(job_payload(job))
+
+
+@api_view(['POST'])
+def briefing_job_resolve_view(request, pk):
+    """Apply the safe self-heal action: requeue a failed job."""
+    from brain.briefing_jobs import append_job_event, job_payload
+    from brain.models import BriefingJob
+
+    try:
+        job = BriefingJob.objects.get(pk=pk)
+    except BriefingJob.DoesNotExist:
+        return Response({'detail': 'Not found.'}, status=404)
+    if job.status != BriefingJob.Status.FAILED:
+        return Response({'detail': 'Only failed jobs can be resolved.'}, status=409)
+    job.status = BriefingJob.Status.RETRYING
+    job.stage = BriefingJob.Stage.QUEUED
+    job.error_code = ''
+    job.error_message = ''
+    job.retryable = False
+    job.retry_count += 1
+    job.save()
+    append_job_event(job, 'self_heal_requested', 'Safe self-heal requeued the briefing job')
+    return Response(job_payload(job), status=202)
+
+
+@api_view(['GET', 'POST'])
+def voice_view(request):
+    """Voice summaries: latest selections plus the playable archive.
+
+    GET  — latest daily summary, latest brief per story, and all generated
+           summaries that have playable audio (newest first).
+    POST — generate a new daily briefing now.
     """
     from brain.models import VoiceSummary
-    from brain.voice import generate_daily_summary
+    from brain.voice import briefing_options
 
     if request.method == 'POST':
+        from brain.briefing_config import briefing_jobs_enabled
+        if not briefing_jobs_enabled():
+            return Response({'detail': 'Not found.'}, status=404)
+        data = request.data or {}
         try:
-            summary = generate_daily_summary()
-        except Exception as exc:  # noqa: BLE001 — surface a clean message
-            return Response({'detail': str(exc)}, status=503)
-        return Response(_voice_summary_payload(summary))
+            minutes = int(data.get('requested_minutes', data.get('minutes', 15)))
+        except (TypeError, ValueError):
+            return Response({'detail': 'minutes must be one of 2, 5, 15 or 30'}, status=400)
+        refresh = data.get('refresh', True)
+        if isinstance(refresh, str):
+            refresh = refresh.strip().lower() not in {'0', 'false', 'no', 'off'}
+        from brain.briefing_jobs import create_or_reuse_job, serialize_job
+        try:
+            job, reused = create_or_reuse_job(minutes, bool(refresh))
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=400)
+        payload = serialize_job(job)
+        payload.update({'job_id': str(job.pk), 'reused': reused})
+        return Response(payload, status=202)
 
-    daily = VoiceSummary.objects.filter(kind=VoiceSummary.Kind.DAILY).first()
-    story_briefs = VoiceSummary.objects.filter(kind=VoiceSummary.Kind.STORY)
+    summaries = list(
+        VoiceSummary.objects.select_related('story').order_by('-created_at')
+    )
+    daily = next((summary for summary in summaries if summary.kind == VoiceSummary.Kind.DAILY and summary.audio), None)
+    latest_story_briefs = {}
+    for summary in summaries:
+        if summary.kind == VoiceSummary.Kind.STORY and summary.story_id not in latest_story_briefs:
+            latest_story_briefs[summary.story_id] = summary
+
+    archive = [
+        _voice_summary_payload(summary)
+        for summary in summaries
+        if summary.audio
+    ]
     return Response({
         'daily': _voice_summary_payload(daily) if daily else None,
         'stories': {
-            str(brief.story_id): _voice_summary_payload(brief)
-            for brief in story_briefs
+            str(story_id): _voice_summary_payload(summary)
+            for story_id, summary in latest_story_briefs.items()
         },
+        'archive': archive,
+        'briefing_options': briefing_options(),
     })
+
+
+@api_view(['GET', 'POST'])
+def briefing_jobs_view(request):
+    """Create/list durable asynchronous daily-briefing jobs."""
+    from brain.briefing_config import briefing_jobs_enabled
+    if not briefing_jobs_enabled():
+        return Response({'detail': 'Not found.'}, status=404)
+    from brain.briefing_jobs import create_or_reuse_job, serialize_job
+    from brain.models import BriefingJob
+
+    if request.method == 'GET':
+        jobs = BriefingJob.objects.select_related('completed_summary').order_by('-requested_at', '-id')[:50]
+        return Response({'jobs': [serialize_job(job) for job in jobs]})
+
+    data = request.data or {}
+    try:
+        minutes = int(data.get('requested_minutes', data.get('minutes', 15)))
+    except (TypeError, ValueError):
+        return Response({'detail': 'minutes must be one of 2, 5, 15 or 30'}, status=400)
+    refresh = data.get('refresh', True)
+    if isinstance(refresh, str):
+        refresh = refresh.strip().lower() not in {'0', 'false', 'no', 'off'}
+    try:
+        job, reused = create_or_reuse_job(minutes, bool(refresh))
+    except ValueError as exc:
+        return Response({'detail': str(exc)}, status=400)
+    payload = serialize_job(job)
+    payload['reused'] = reused
+    return Response(payload, status=202)
+
+
+def _briefing_job_or_404(job_id):
+    from brain.briefing_config import briefing_jobs_enabled
+    if not briefing_jobs_enabled():
+        return None
+    from brain.models import BriefingJob
+    try:
+        return BriefingJob.objects.select_related('completed_summary').get(pk=job_id)
+    except BriefingJob.DoesNotExist:
+        return None
+
+
+@api_view(['GET'])
+def briefing_job_detail_view(request, job_id):
+    from brain.briefing_jobs import serialize_job
+    job = _briefing_job_or_404(job_id)
+    if not job:
+        return Response({'detail': 'Not found.'}, status=404)
+    return Response(serialize_job(job))
+
+
+@api_view(['POST'])
+def briefing_job_retry_view(request, job_id):
+    from brain.briefing_jobs import requeue_job, serialize_job
+    job = _briefing_job_or_404(job_id)
+    if not job:
+        return Response({'detail': 'Not found.'}, status=404)
+    try:
+        job = requeue_job(job.pk, event_type='retried', message='Briefing job retried by user')
+    except ValueError as exc:
+        return Response({'detail': str(exc)}, status=409)
+    return Response(serialize_job(job))
+
+
+@api_view(['POST'])
+def briefing_job_cancel_view(request, job_id):
+    from brain.briefing_jobs import cancel_job, serialize_job
+    job = _briefing_job_or_404(job_id)
+    if not job:
+        return Response({'detail': 'Not found.'}, status=404)
+    try:
+        job = cancel_job(job.pk)
+    except ValueError as exc:
+        return Response({'detail': str(exc)}, status=409)
+    return Response(serialize_job(job))
+
+
+@api_view(['POST'])
+def briefing_job_resolve_view(request, job_id):
+    """Guarded remediation seam: only retryable jobs may self-heal by requeueing."""
+    from brain.briefing_jobs import requeue_job, serialize_job
+    job = _briefing_job_or_404(job_id)
+    if not job:
+        return Response({'detail': 'Not found.'}, status=404)
+    action = (request.data or {}).get('action', 'self_heal')
+    if action != 'self_heal':
+        return Response({'detail': 'Only the self_heal action is supported.'}, status=409)
+    try:
+        job = requeue_job(job.pk, event_type='self_heal_queued', message='Safe self-heal queued a retry')
+    except ValueError as exc:
+        return Response({'detail': str(exc)}, status=409)
+    return Response(serialize_job(job))
 
 
 @api_view(['POST'])
@@ -385,6 +697,8 @@ def _voice_summary_payload(summary):
         'audio_url': summary.audio.url if summary.audio else None,
         'duration_seconds': summary.duration_seconds,
         'model': summary.model,
+        'story_id': summary.story_id,
+        'story_title': summary.story.title if summary.story_id and summary.story else '',
         'story_ids': summary.story_ids,
         'created_at': summary.created_at.isoformat(),
     }

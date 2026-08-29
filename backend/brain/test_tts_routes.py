@@ -1,0 +1,95 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from django.test import SimpleTestCase
+
+from brain.tts import (
+    DAILY_MODEL,
+    JETSON_FALLBACK_MODEL,
+    PC_PROFILES,
+    SUPPORTED_MODELS,
+    TTSUnavailableError,
+    _build_pc_remote_command,
+    generate_speech,
+)
+
+
+class EllaProfileTests(SimpleTestCase):
+    def test_only_public_profile_is_pc_ella_17b(self):
+        self.assertEqual(SUPPORTED_MODELS, {'ella-v1-17b'})
+        self.assertEqual(DAILY_MODEL, 'ella-v1-17b')
+        profile = PC_PROFILES[DAILY_MODEL]
+        self.assertEqual(profile['speaker'], 'ella')
+        self.assertIn('1.7B-Base', '/mnt/ai-models/hf-cache/hub/models--Qwen--Qwen3-TTS-12Hz-1.7B-Base')
+        self.assertIn('qwen-ella', profile['adapter'])
+        self.assertNotIn('kate', profile['speaker'])
+
+    def test_non_ella_models_are_rejected(self):
+        for model in ('higgs', 'kokoro', 'qwen', 'voxcpm', 'orpheus', 'kate-v1-06b'):
+            with self.subTest(model=model), self.assertRaisesRegex(TTSUnavailableError, 'Unsupported TTS model'):
+                generate_speech('test', Path('/tmp/unsupported.wav'), model=model)
+
+    def test_pc_command_uses_17b_ella_and_stdin(self):
+        command = _build_pc_remote_command(PC_PROFILES[DAILY_MODEL], '/tmp/ella.wav', seed=123)
+        remote = command[-1]
+        self.assertIn('Qwen3-TTS-12Hz-1.7B-Base', remote)
+        self.assertIn('qwen-ella-lora/checkpoint-epoch-9', remote)
+        self.assertIn("'ella'", remote)
+        self.assertIn('sys.stdin.read()', remote)
+        self.assertIn('--seed', remote)
+        self.assertNotIn('higgs', remote)
+        self.assertNotIn('kate', remote)
+
+
+class EllaRoutingTests(SimpleTestCase):
+    @patch('brain.tts._generate_pc_profile_speech')
+    @patch('brain.tts._generate_jetson_speech')
+    @patch('brain.tts.pc_is_available', return_value=True)
+    def test_online_pc_is_primary(self, available, jetson, pc):
+        pc.return_value = {'model': DAILY_MODEL, 'host': 'pc'}
+        with TemporaryDirectory() as directory:
+            result = generate_speech('test', Path(directory) / 'test.wav', model=DAILY_MODEL, timeout=37)
+        self.assertEqual(result['host'], 'pc')
+        pc.assert_called_once()
+        jetson.assert_not_called()
+
+    @patch('brain.tts._generate_pc_profile_speech')
+    @patch('brain.tts._generate_jetson_speech')
+    @patch('brain.tts.pc_is_available', return_value=False)
+    def test_offline_pc_uses_ella_jetson_fallback(self, available, jetson, pc):
+        jetson.return_value = {'model': JETSON_FALLBACK_MODEL, 'host': 'jetson'}
+        with TemporaryDirectory() as directory:
+            result = generate_speech('test', Path(directory) / 'test.wav', model=DAILY_MODEL, timeout=38)
+        self.assertEqual(result['host'], 'jetson')
+        jetson.assert_called_once_with('test', Path(directory) / 'test.wav', JETSON_FALLBACK_MODEL, 38)
+        pc.assert_not_called()
+
+    @patch('brain.tts.PI_CONTROL_TOKEN', 'configured')
+    @patch('brain.tts.shutdown_pc')
+    @patch('brain.tts.wake_pc')
+    @patch('brain.tts._wait_for_pc', return_value=True)
+    @patch('brain.tts._generate_pc_profile_speech')
+    @patch('brain.tts._generate_jetson_speech', side_effect=TTSUnavailableError('Jetson unavailable'))
+    @patch('brain.tts.pc_is_available', return_value=False)
+    def test_jetson_failure_wakes_pc_and_shuts_it_down(self, available, jetson, pc, wait, wake, shutdown):
+        pc.return_value = {'model': DAILY_MODEL, 'host': 'pc'}
+        with TemporaryDirectory() as directory:
+            result = generate_speech('test', Path(directory) / 'test.wav', model=DAILY_MODEL, timeout=39)
+        self.assertEqual(result['host'], 'pc')
+        jetson.assert_called_once_with('test', Path(directory) / 'test.wav', JETSON_FALLBACK_MODEL, 39)
+        wake.assert_called_once_with()
+        wait.assert_called_once_with()
+        pc.assert_called_once()
+        shutdown.assert_called_once_with()
+
+    @patch('brain.tts.shutdown_pc')
+    @patch('brain.tts._generate_pc_profile_speech', side_effect=TTSUnavailableError('PC failed'))
+    @patch('brain.tts._generate_jetson_speech', side_effect=TTSUnavailableError('Jetson failed'))
+    @patch('brain.tts.pc_is_available', return_value=True)
+    def test_online_pc_failure_does_not_power_cycle(self, available, jetson, pc, shutdown):
+        with self.assertRaisesRegex(TTSUnavailableError, 'Jetson failed'):
+            generate_speech('test', Path('/tmp/test.wav'), model=DAILY_MODEL, timeout=40)
+        pc.assert_called_once()
+        jetson.assert_called_once_with('test', Path('/tmp/test.wav'), JETSON_FALLBACK_MODEL, 40)
+        shutdown.assert_not_called()

@@ -1,0 +1,95 @@
+import wave
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from django.core.management import call_command
+from django.test import TestCase, override_settings
+
+from brain.models import BriefingChunk, BriefingJob, VoiceSummary
+from brain.tts import TTSUnavailableError
+
+
+def write_test_wav(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), 'wb') as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(24000)
+        wav_file.writeframes(b'\x00\x00' * 2400)
+
+
+@override_settings(BRIEFING_JOBS_ENABLED=True)
+class BriefingWorkerTests(TestCase):
+    @patch('brain.briefing_pipeline.open_briefing_tts_session')
+    @patch('brain.briefing_pipeline.compose_daily_script')
+    @patch('brain.briefing_pipeline.run_ingest')
+    def test_once_publishes_only_after_chunks_are_valid(
+        self, run_ingest, compose_daily_script, open_session
+    ):
+        compose_daily_script.return_value = ('First sentence. Second sentence.', [])
+
+        def generate(text, output, model=None, timeout=None, seed=None):
+            write_test_wav(Path(output))
+            return {
+                'duration_seconds': 0.1,
+                'bytes': Path(output).stat().st_size,
+                'model': model,
+                'route': 'jetson',
+                'host': 'jetson',
+            }
+
+        session = Mock()
+        session.generate.side_effect = generate
+        session.pc_was_online = False
+        session.pc_woken_by_job = False
+        open_session.return_value = session
+        job = BriefingJob.objects.create(idempotency_key='worker-success', requested_minutes=2, refresh=True)
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            call_command('run_briefing_worker', '--once')
+
+            job.refresh_from_db()
+            self.assertEqual(job.status, BriefingJob.Status.COMPLETED)
+            self.assertEqual(job.stage, BriefingJob.Stage.COMPLETED)
+            self.assertIsNotNone(job.completed_summary)
+            self.assertTrue(job.completed_summary.audio)
+            self.assertTrue((Path(media_root) / job.completed_summary.audio.name).is_file())
+            self.assertEqual(VoiceSummary.objects.count(), 1)
+            self.assertTrue(BriefingChunk.objects.filter(job=job, status=BriefingChunk.Status.COMPLETED).exists())
+            self.assertIn('published', list(job.events.values_list('event_type', flat=True)))
+            run_ingest.assert_called_once()
+            self.assertGreaterEqual(session.generate.call_count, 1)
+            session.close.assert_called_once_with()
+
+    @patch('brain.briefing_pipeline.diagnose_job_error')
+    @patch('brain.briefing_pipeline.compose_daily_script', return_value=('A bounded test script.', []))
+    @patch('brain.briefing_pipeline.open_briefing_tts_session')
+    def test_once_records_typed_failure_without_creating_phantom_audio(
+        self, open_session, compose_daily_script, diagnose
+    ):
+        session = Mock()
+        session.generate.side_effect = TTSUnavailableError('Jetson TTS timed out after 41s')
+        session.pc_was_online = False
+        session.pc_woken_by_job = False
+        open_session.return_value = session
+        job = BriefingJob.objects.create(idempotency_key='worker-failure', requested_minutes=2, refresh=False)
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            call_command('run_briefing_worker', '--once')
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, BriefingJob.Status.FAILED)
+        self.assertEqual(job.stage, BriefingJob.Stage.FAILED)
+        self.assertEqual(job.error_code, 'JETSON_TIMEOUT')
+        self.assertTrue(job.retryable)
+        self.assertIsNone(job.completed_summary)
+        self.assertEqual(VoiceSummary.objects.count(), 0)
+        chunk = BriefingChunk.objects.get(job=job)
+        self.assertEqual(chunk.status, BriefingChunk.Status.FAILED)
+        self.assertEqual(chunk.error_code, 'JETSON_TIMEOUT')
+        self.assertTrue(chunk.error_message)
+        diagnose.assert_called_once()
+        event_types = list(job.events.values_list('event_type', flat=True))
+        self.assertIn('chunk_failed', event_types)
+        self.assertIn('failed', event_types)

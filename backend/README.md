@@ -46,8 +46,9 @@ The Vite dev server proxies `/api` → `127.0.0.1:8000` (see `../vite.config.js`
 
 - `GET /api/stories/?category=&q=&trend=` — feed, sorted by signal score
 - `GET /api/stories/<id>/` — drawer detail
-- `GET/POST /api/settings/` — moderation mode + source toggles
-- Admin: `/admin/` (Signal, Story, IngestRun, Setting)
+- `GET/POST /api/settings/` — moderation/source settings plus curation model and fallback routing
+- Curation settings manage non-secret provider/model options; credentials stay on the Pi
+- Admin: `/admin/` (Signal, Story, IngestRun, Setting, CurationRouteOption)
 
 ## Moderation (Hermes — always on)
 
