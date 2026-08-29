@@ -64,6 +64,11 @@ class Signal(TimeStampedModel):
     moderation_claim_token = models.CharField(max_length=64, blank=True, default='')
     moderation_claimed_at = models.DateTimeField(null=True, blank=True)
     moderation_claimed_by = models.CharField(max_length=96, blank=True, default='')
+    # Durable business ownership while a batch is open (cleared on decision).
+    moderation_batch = models.ForeignKey(
+        'ModerationBatch', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='+',
+    )
     # YouTube video id (for embeds)
     video_id = models.CharField(max_length=32, blank=True, default='')
 
@@ -166,6 +171,7 @@ class ModerationDispatch(TimeStampedModel):
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
     attempts = models.PositiveIntegerField(default=0)
     next_attempt_at = models.DateTimeField(null=True, blank=True)
+    execution_enabled = models.BooleanField(default=False)
     delivery_id = models.CharField(max_length=128, blank=True, default='')
     accepted_at = models.DateTimeField(null=True, blank=True)
     last_error = models.TextField(blank=True, default='')
@@ -196,6 +202,92 @@ class SignalPublicationJob(TimeStampedModel):
     class Meta:
         ordering = ['created_at', 'id']
 
+class ModerationBatch(TimeStampedModel):
+    """Immutable moderation request for an exact set of Signals.
+
+    The canonical request JSON and its SHA-256 are written once at creation and
+    are never mutated; retries resend the same bytes with the same request_id.
+    Worker leases are fenced by a monotonically increasing lease_epoch.
+    """
+
+    class Status(models.TextChoices):
+        READY = 'ready', 'Ready'
+        IN_FLIGHT = 'in_flight', 'In flight'
+        RETRY_WAIT = 'retry_wait', 'Retry wait'
+        BLOCKED = 'blocked', 'Blocked'
+        COMPLETED = 'completed', 'Completed'
+        CANCELLED = 'cancelled', 'Cancelled'
+
+    class ErrorCodes(models.TextChoices):
+        NONE = ''
+        SERVICE_AUTH = 'service_auth', 'Service authentication rejected'
+        SERVICE_UNREACHABLE = 'service_unreachable', 'Moderation service unreachable'
+        SERVICE_TIMEOUT = 'service_timeout', 'Moderation service timed out'
+        MODEL_OUTPUT_INVALID = 'model_output_invalid', 'Model output failed validation'
+        POLICY_MISMATCH = 'policy_mismatch', 'Policy/model/protocol mismatch'
+        REQUEST_CONFLICT = 'request_conflict', 'Request identity conflict'
+        CONFIG = 'config', 'Configuration error'
+
+    class CoordinationKind(models.TextChoices):
+        DISPATCH = 'dispatch', 'Ingest-run dispatch'
+        CATCHUP = 'catchup', 'Run-less catch-up backlog'
+
+    dispatch = models.ForeignKey(
+        'ModerationDispatch', null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='batches',
+    )
+    coordination = models.CharField(
+        max_length=16, choices=CoordinationKind.choices, default=CoordinationKind.DISPATCH,
+    )
+    request_id = models.CharField(max_length=64, unique=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.READY)
+    request_json = models.JSONField()
+    request_sha256 = models.CharField(max_length=64)
+    schema_version = models.PositiveIntegerField(default=1)
+    policy_version = models.CharField(max_length=64, default='signal-desk-v1')
+    ingest_run = models.ForeignKey(
+        IngestRun, null=True, blank=True, on_delete=models.SET_NULL, related_name='moderation_batches',
+    )
+    attempts = models.PositiveIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
+    lease_owner = models.CharField(max_length=96, blank=True, default='')
+    lease_expires_at = models.DateTimeField(null=True, blank=True)
+    lease_epoch = models.PositiveIntegerField(default=0)
+    response_json = models.JSONField(null=True, blank=True)
+    response_sha256 = models.CharField(max_length=64, blank=True, default='')
+    completed_at = models.DateTimeField(null=True, blank=True)
+    last_error_code = models.CharField(max_length=32, blank=True, default='')
+    last_error = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['created_at', 'id']
+        indexes = [
+            models.Index(fields=['status', 'next_attempt_at', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f'ModerationBatch {self.request_id[:8]} ({self.status})'
+
+
+class ModerationBatchItem(TimeStampedModel):
+    """Immutable per-Signal entry of one moderation batch."""
+
+    batch = models.ForeignKey(ModerationBatch, on_delete=models.CASCADE, related_name='items')
+    signal = models.ForeignKey(
+        'Signal', on_delete=models.PROTECT, related_name='moderation_batch_items',
+    )
+    ordinal = models.PositiveIntegerField()
+    input_sha256 = models.CharField(max_length=64)
+
+    class Meta:
+        ordering = ['ordinal']
+        constraints = [
+            models.UniqueConstraint(fields=['batch', 'signal'], name='uniq_batch_signal'),
+            models.UniqueConstraint(fields=['batch', 'ordinal'], name='uniq_batch_ordinal'),
+        ]
+
+    def __str__(self):
+        return f'#{self.ordinal} signal={self.signal_id}'
 
 class StoryResearchJob(TimeStampedModel):
     """Lower-priority durable research enrichment for one Story."""
