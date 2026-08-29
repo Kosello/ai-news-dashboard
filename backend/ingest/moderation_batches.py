@@ -287,4 +287,151 @@ def record_batch_failure(
             fresh.last_error_code,
             retryable,
         )
-        return True
+        return True# ── Plan Tasks 10-11: fenced atomic response application ────────────────────
+
+
+class ApplyResult:
+    def __init__(self, ok: bool, error_code: str = "", detail: str = ""):
+        self.ok = ok
+        self.error_code = error_code
+        self.error = detail
+
+
+def _dec_for(decisions, signal_id):
+    for d in decisions:
+        if d["id"] == signal_id:
+            return d
+    return None
+
+
+def _result(ok, code="", detail=""):
+    return ApplyResult(ok=ok, error_code=code, detail=detail or code)
+
+
+def apply_batch_response(batch_id: int, *, raw_response: bytes, worker_id: str,
+                         lease_epoch: int) -> ApplyResult:
+    """Fenced, all-or-nothing application of one validated service response.
+
+    Plan Task 11 order: fence → revalidate stored request hash and exact item
+    set → recompute current Signal hashes → apply all decisions → BrainLog
+    audit rows → idempotent publication jobs → clear ownership → store the
+    canonical response and complete the batch → advance the dispatch only when
+    no pending/reviewing Signals remain for the run (amendment A8).
+    """
+    import json as _json
+
+    from brain.models import BrainLog, SignalPublicationJob
+    from ingest.moderation_contract import (
+        ContractError,
+        canonical_json_bytes,
+        parse_service_response,
+        sha256_hex,
+    )
+
+    now = timezone.now()
+    response_digest = sha256_hex(raw_response)
+
+    with transaction.atomic():
+        fresh = ModerationBatch.objects.filter(pk=batch_id).first()
+        if fresh is None:
+            return _result(False, "batch_not_found")
+
+        # Idempotent replay: an already committed identical response is a no-op.
+        if fresh.status == ModerationBatch.Status.COMPLETED:
+            if fresh.response_sha256 == response_digest:
+                return _result(True)
+            return _result(False, "already_completed")
+
+        if (
+            fresh.status != ModerationBatch.Status.IN_FLIGHT
+            or fresh.lease_owner != worker_id
+            or fresh.lease_epoch != lease_epoch
+            or fresh.lease_expires_at is None
+            or fresh.lease_expires_at <= now
+        ):
+            return _result(False, "not_lease_owner")
+
+        request_bytes = canonical_json_bytes(fresh.request_json)
+        try:
+            parsed = parse_service_response(raw_response, request_bytes)
+        except ContractError as exc:
+            return _result(False, "contract_invalid", str(exc))
+
+        items = list(fresh.items.select_related("signal").order_by("ordinal"))
+        expected_ids = {it.signal_id for it in items}
+        decisions = parsed["decisions"]
+        decision_ids = {d["id"] for d in decisions}
+        if len(decisions) != len(items) or decision_ids != expected_ids:
+            return _result(False, "incomplete_set")
+
+        # Content binding: current Signal fields must still hash to the snapshot.
+        for it in items:
+            current = signal_snapshot(it.signal)
+            current.pop("input_sha256", None)
+            if sha256_hex(canonical_json_bytes(current)) != it.input_sha256:
+                return _result(False, "content_changed", f"signal {it.signal_id}")
+
+        by_id = {d["id"]: d for d in decisions}
+        for it in items:
+            sig = it.signal
+            decision = by_id[sig.pk]["decision"]
+            reason = by_id[sig.pk].get("reason", "")
+            sig.moderation = (
+                Signal.Moderation.APPROVED
+                if decision == "approved"
+                else Signal.Moderation.REJECTED
+            )
+            sig.moderated_by = "model-worker"
+            sig.moderation_claim_token = ""
+            sig.moderation_batch = None
+            sig.save(update_fields=[
+                "moderation", "moderated_by", "moderation_claim_token",
+                "moderation_batch", "updated_at",
+            ])
+            BrainLog.objects.create(
+                stage=BrainLog.Stage.MODERATE,
+                signal=sig,
+                response=_json.dumps(
+                    {"decision": decision, "moderator": "model-worker", "reason": reason[:500]},
+                    ensure_ascii=False,
+                ),
+                ok=True,
+                duration_ms=0,
+            )
+            if sig.moderation == Signal.Moderation.APPROVED:
+                SignalPublicationJob.objects.get_or_create(signal=sig)
+
+        fresh.status = ModerationBatch.Status.COMPLETED
+        fresh.completed_at = now
+        fresh.response_json = parsed
+        fresh.response_sha256 = response_digest
+        fresh.lease_owner = ""
+        fresh.lease_expires_at = None
+        fresh.save(update_fields=[
+            "status", "completed_at", "response_json",
+            "response_sha256", "lease_owner", "updated_at",
+        ])
+
+        # Amendment A8: dispatch advance is run-scoped, not batch-scoped.
+        if fresh.ingest_run_id is not None:
+            remaining = Signal.objects.filter(
+                ingest_run_id=fresh.ingest_run_id,
+                moderation__in=(Signal.Moderation.PENDING, Signal.Moderation.REVIEWING),
+            ).count()
+            if remaining == 0:
+                ModerationDispatch.objects.filter(
+                    ingest_run_id=fresh.ingest_run_id,
+                    status__in=(
+                        ModerationDispatch.Status.QUEUED,
+                        ModerationDispatch.Status.SENDING,
+                        ModerationDispatch.Status.RETRYING,
+                        ModerationDispatch.Status.ACCEPTED,
+                    ),
+                ).update(status=ModerationDispatch.Status.ACCEPTED)
+
+        logger.info(
+            "moderation batch applied: batch=%s decisions=%d ok=True",
+            batch_id,
+            len(decisions),
+        )
+        return _result(True)

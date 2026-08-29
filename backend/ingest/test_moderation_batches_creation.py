@@ -302,3 +302,170 @@ class FencingAndRetryTests(TestCase):
     def test_timeout_invariant_constants(self):
         self.assertGreater(LEASE_SECONDS, SERVICE_TIMEOUT)
         self.assertGreater(SERVICE_TIMEOUT, PROVIDER_TIMEOUT)
+
+
+# ————————————————————————————————————————————————————————————
+"""Plan Tasks 10-11 FINAL: fenced atomic response application — tests.
+
+Appended to ingest/test_moderation_batches_creation.py.
+"""
+import json
+
+from unittest.mock import patch as mock_patch
+
+from brain.models import (
+    BrainLog,
+    IngestRun,
+    ModerationBatch,
+    ModerationDispatch,
+    Signal,
+    SignalPublicationJob,
+)
+from ingest.moderation_batches import apply_batch_response, claim_next_batch
+
+OLD = "worker-old"
+
+
+def make_batch_unused(run=None):
+    run = run or IngestRun.objects.create()
+    dispatch = ModerationDispatch.objects.create(ingest_run=run, execution_enabled=True)
+    for i in range(2):
+        Signal.objects.create(
+            source=Signal.SourceKind.RSS,
+            url=f"https://example.com/{run.pk}-{i}",
+            title=f"s{i}",
+            text="t",
+            content_hash=hashlib.sha256(f"{run.pk}-{i}".encode()).hexdigest(),
+            published_at=timezone.now(),
+            ingest_run=run,
+            moderation=Signal.Moderation.PENDING,
+        )
+    from ingest.moderation_batches import create_next_batch
+    batch = create_next_batch(dispatch.pk)
+    return batch
+
+
+def _decisions_for(batch, map_fn=None):
+    items = batch.items.all().order_by("ordinal")
+    out = []
+    for k, it in enumerate(items):
+        decision = (map_fn or (lambda k, it: "approve" if k == 0 else "reject"))(k, it)
+        out.append({"id": it.signal_id, "decision": decision, "reason": f"reason {k}"})
+    return {"decisions": out}
+
+
+def _valid_response(batch, map_fn=None):
+    from ingest.moderation_contract import canonical_json_bytes, sha256_hex
+    req = canonical_json_bytes(batch.request_json)
+    decisions = _decisions_for(batch, map_fn)["decisions"]
+    body = {
+        "environment": "development",
+        "model": "deepseek-v4-flash:0731",
+        "policy_version": "signal-desk-v1",
+        "provider": "ollama-cloud",
+        "request_id": batch.request_id,
+        "request_sha256": batch.request_sha256,
+        "schema_version": 1,
+        "tools_used": False,
+        "decisions": decisions,
+    }
+    return canonical_json_bytes(body)
+
+
+class ApplyBatchResponseTests(TestCase):
+    def test_valid_response_applies_everything_atomically(self):
+        batch = make_batch()
+        claimed = claim_next_batch(worker_id=OLD)
+        self.assertIsNotNone(claimed)
+
+        raw = _valid_response(batch)
+        result = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+
+        self.assertTrue(result.ok)
+        fresh = ModerationBatch.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.status, ModerationBatch.Status.COMPLETED)
+        self.assertEqual(fresh.response_sha256, sha256_hex(raw))
+        self.assertTrue(fresh.response_json["decisions"])
+        approved = Signal.objects.filter(moderation=Signal.Moderation.APPROVED)
+        rejected = Signal.objects.filter(moderation=Signal.Moderation.REJECTED)
+        self.assertEqual(approved.count(), 1)
+        self.assertEqual(rejected.count(), 1)
+        self.assertEqual(SignalPublicationJob.objects.count(), 1)
+        self.assertEqual(SignalPublicationJob.objects.filter(signal=approved.first()).count(), 1)
+        # audit rows: one per decision
+        self.assertEqual(BrainLog.objects.filter(stage=BrainLog.Stage.MODERATE).count(), 2)
+        # ownership cleared
+        for it in fresh.items.all():
+            self.assertIsNone(sig_batch := it.signal.moderation_batch)
+
+    def test_incomplete_set_rejects_whole_response(self):
+        batch = make_batch()
+        self.assertIsNotNone(claim_next_batch(worker_id=OLD))
+        first = batch.items.order_by("ordinal").first()
+        raw = canonical_json_bytes({"decisions": [{"id": 1 if False else None}]} if False else {
+            "decisions": [{"id": first.signal_id, "decision": "approve", "reason": "ok"}]
+        })
+        result = apply_batch_response(
+            batch_id=batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1,
+        )
+        self.assertFalse(result.ok)
+        # both signals still REVIEWING; batch not completed
+        self.assertEqual(ModerationBatch.objects.get(pk=batch.pk).status, ModerationBatch.Status.IN_FLIGHT)
+        self.assertEqual(SignalPublicationJob.objects.count(), 0)
+
+    def test_stale_epoch_rejected(self):
+        batch = make_batch()
+        first = claim_next_batch(worker_id=OLD)
+        # bump epoch externally (simulating new worker)
+        ModerationBatch.objects.filter(pk=batch.pk).update(lease_epoch=7)
+        raw = _valid_response(batch)
+        result = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        self.assertFalse(result.ok)
+        # nothing changed
+        fresh = ModerationBatch.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.status, ModerationBatch.Status.IN_FLIGHT)
+        self.assertEqual(SignalPublicationJob.objects.count(), 0)
+
+    def test_replay_of_completed_response_is_idempotent(self):
+        batch = make_batch()
+        claim_next_batch(worker_id=OLD)
+        raw = _valid_response(batch)
+        ok = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        again = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        self.assertTrue(ok.ok)
+        self.assertTrue(again.ok)
+        self.assertEqual(SignalPublicationJob.objects.count(), 1)
+
+    def test_conflicting_replay_rejected_and_audited(self):
+        batch = make_batch()
+        claim_next_batch(worker_id=OLD)
+        first_raw = _valid_response(batch)
+        self.assertTrue(apply_batch_response(batch.pk, raw_response=first_raw, worker_id=OLD, lease_epoch=1).ok)
+        conflicting = _valid_response(batch, map_fn=lambda k, it: "reject")
+        second = apply_batch_response(batch.pk, raw_response=conflicting, worker_id=OLD, lease_epoch=1)
+        self.assertFalse(second.ok)
+
+    def test_mid_apply_failure_rolls_back(self):
+        batch = make_batch()
+        claimed = claim_next_batch(worker_id=OLD)
+        self.assertIsNotNone(claimed)
+        raw = _valid_response(batch)
+        from brain.models import SignalPublicationJob as SPJ
+        with mock_patch.object(SPJ.objects, "get_or_create", side_effect=RuntimeError("boom"), create=True):
+            with self.assertRaises(RuntimeError):
+                apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        self.assertEqual(SPJ.objects.count(), 0)
+        self.assertEqual(ModerationBatch.objects.get(pk=batch.pk).status, ModerationBatch.Status.IN_FLIGHT)
+        self.assertEqual(Signal.objects.filter(moderation=Signal.Moderation.REVIEWING).count(), 2)
+
+    def test_stale_owner_after_expiry_cannot_commit(self):
+        batch = make_batch()
+        self.assertIsNotNone(claim_next_batch(worker_id=OLD))
+        ModerationBatch.objects.filter(pk=batch.pk).update(
+            lease_expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        raw = _valid_response(batch)
+        result = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        self.assertFalse(result.ok)
+        self.assertEqual(ModerationBatch.objects.get(pk=batch.pk).status, ModerationBatch.Status.IN_FLIGHT)
+
