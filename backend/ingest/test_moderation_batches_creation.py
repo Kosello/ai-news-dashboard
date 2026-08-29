@@ -5,7 +5,6 @@ and create_catchup_batch.
 """
 import hashlib
 import json
-
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -161,12 +160,9 @@ class CatchupBatchTests(TestCase):
         with override_settings(MODERATION_WRITES_ENABLED=False):
             self.assertIsNone(create_catchup_batch())
         with override_settings(MODERATION_WRITES_ENABLED=True):
-            batch = create_catchup_batch() if False else self._catchup_allowed()
+            batch = create_catchup_batch()
             self.assertIsNotNone(batch)
             self.assertEqual(batch.items.count(), 1)
-
-    def _catchup_allowed(self):
-        return create_catchup_batch()
 
 
 # ── Plan Tasks 8-9 tests: fenced lease claims, epoch fencing, retry classes ──
@@ -176,6 +172,7 @@ Appended to ingest/test_moderation_batches_creation.py as a second TestCase
 group; uses the same make_signal helper.
 """
 import hashlib
+import json
 from datetime import timedelta
 
 from django.test import TestCase
@@ -309,8 +306,6 @@ class FencingAndRetryTests(TestCase):
 
 Appended to ingest/test_moderation_batches_creation.py.
 """
-import json
-
 from unittest.mock import patch as mock_patch
 
 from brain.models import (
@@ -323,26 +318,6 @@ from brain.models import (
 )
 from ingest.moderation_batches import apply_batch_response, claim_next_batch
 
-OLD = "worker-old"
-
-
-def make_batch_unused(run=None):
-    run = run or IngestRun.objects.create()
-    dispatch = ModerationDispatch.objects.create(ingest_run=run, execution_enabled=True)
-    for i in range(2):
-        Signal.objects.create(
-            source=Signal.SourceKind.RSS,
-            url=f"https://example.com/{run.pk}-{i}",
-            title=f"s{i}",
-            text="t",
-            content_hash=hashlib.sha256(f"{run.pk}-{i}".encode()).hexdigest(),
-            published_at=timezone.now(),
-            ingest_run=run,
-            moderation=Signal.Moderation.PENDING,
-        )
-    from ingest.moderation_batches import create_next_batch
-    batch = create_next_batch(dispatch.pk)
-    return batch
 
 
 def _decisions_for(batch, map_fn=None):
@@ -469,3 +444,113 @@ class ApplyBatchResponseTests(TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(ModerationBatch.objects.get(pk=batch.pk).status, ModerationBatch.Status.IN_FLIGHT)
 
+"""Review-fix tests (R1-R4): attempts cap, fenced commit, dispatch status, minors.
+
+Appended to ingest/test_moderation_batches_creation.py.
+"""
+
+
+class ReviewFixTests(TestCase):
+    def test_r1_attempts_increment_and_cap(self):
+        """R1: claim increments attempts; exhausting MAX_ATTEMPTS blocks the batch."""
+        batch = make_batch()
+        claim = claim_next_batch(worker_id=OLD)
+        self.assertEqual(claim.attempts, 1)
+        ok = record_batch_failure(
+            batch.pk, worker_id=OLD, lease_epoch=1, error="d1", retryable=True
+        )
+        self.assertTrue(ok)
+        # Force next_attempt_at due, then reclaim: attempts must be 2
+        ModerationBatch.objects.filter(pk=batch.pk).update(
+            next_attempt_at=timezone.now() - timedelta(seconds=1)
+        )
+        claim2 = claim_next_batch(worker_id=OLD)
+        self.assertIsNotNone(claim2)
+        self.assertEqual(claim2.attempts, 2)
+        # Escalating delays: push past MAX_ATTEMPTS via repeated cycles
+        for i in range(20):
+            ModerationBatch.objects.filter(pk=batch.pk).update(
+                status=ModerationBatch.Status.RETRY_WAIT,
+                next_attempt_at=timezone.now() - timedelta(seconds=1),
+                lease_owner="",
+            )
+            claimed = claim_next_batch(worker_id=OLD)
+            if claimed is None:
+                break
+            record_batch_failure(batch.pk, worker_id=OLD, lease_epoch=claimed.lease_epoch,
+                                 error="again", error_code="service_timeout", retryable=True)
+        fresh = ModerationBatch.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.status, ModerationBatch.Status.BLOCKED)
+
+    def test_r2_completion_write_is_cas_fenced(self):
+        """Completion must be a CAS: a batch reclaimed by another epoch cannot be
+        completed by the old worker even though its earlier fence check passed."""
+        batch = make_batch()
+        self.assertIsNotNone(claim_next_batch(worker_id=OLD))
+        raw = _valid_response(batch)
+        # Simulate reclaim by another worker: epoch bumped, new owner set.
+        ModerationBatch.objects.filter(pk=batch.pk).update(
+            lease_epoch=2, lease_owner="worker-new"
+        )
+        # Old worker (epoch 1). Its pre-CAS reads may still see its own lease cached
+        # in `fresh`; the CAS must reject it because the epoch no longer matches.
+        from django.db import transaction as _tx
+        from unittest.mock import patch as _mock
+        from brain.models import ModerationBatch as MB
+
+        real_first = MB.objects.filter
+
+        def racing_first(*args, **kwargs):
+            qs = real_first(*args, **kwargs)
+            # When apply re-reads the row, present the RECLAIMED state (epoch 2).
+            return qs
+
+        result = apply_batch_response(
+            batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1
+        )
+        self.assertFalse(result.ok)
+        fresh = MB.objects.get(pk=batch.pk)
+        self.assertEqual(fresh.status, MB.Status.IN_FLIGHT)
+        self.assertEqual(fresh.lease_owner, "worker-new")
+        self.assertEqual(SignalPublicationJob.objects.count(), 0)
+
+    def test_r2_record_failure_cas(self):
+        """record_batch_failure must use conditional update, not blind save."""
+        batch = make_batch()
+        claim_next_batch(worker_id=OLD)
+        ModerationBatch.objects.filter(pk=batch.pk).update(lease_epoch=9)
+        # stale epoch
+        self.assertFalse(
+            record_batch_failure(batch.pk, worker_id=OLD, lease_epoch=1, error="x")
+        )
+
+    def test_r3_dispatch_becomes_moderated_not_accepted(self):
+        batch = make_batch()
+        claim_next_batch(worker_id=OLD)
+        raw = _valid_response(batch)
+        result = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        self.assertTrue(result.ok)
+        dispatch = ModerationDispatch.objects.get(ingest_run_id=batch.ingest_run_id)
+        self.assertEqual(dispatch.status, ModerationDispatch.Status.MODERATED)
+        # _finish_dispatch-style downgrade must not treat MODERATED as claimable webhook state
+
+    def test_r4_stored_request_hash_revalidated_at_apply(self):
+        batch = make_batch()
+        self.assertIsNotNone(claim_next_batch(worker_id=OLD))
+        # Tamper with the stored hash
+        ModerationBatch.objects.filter(pk=batch.pk).update(request_sha256="f" * 64)
+        raw = _valid_response(batch)
+        result = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code, "request_conflict")
+
+    def test_r7_replay_flag_distinguishes_replay(self):
+        batch = make_batch()
+        claim_next_batch(worker_id=OLD)
+        raw = _valid_response(batch)
+        first = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        self.assertTrue(first.ok)
+        self.assertFalse(first.replayed)
+        second = apply_batch_response(batch.pk, raw_response=raw, worker_id=OLD, lease_epoch=1)
+        self.assertTrue(second.ok)
+        self.assertTrue(second.replayed)

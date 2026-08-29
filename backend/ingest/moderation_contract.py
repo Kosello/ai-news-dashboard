@@ -87,19 +87,6 @@ def input_sha256(snapshot: dict[str, Any]) -> str:
     return sha256_hex(canonical_json_bytes(payload))
 
 
-def _check_bounded_str(value: Any, field: str, maximum: int, required: bool = False) -> None:
-    if value is None:
-        if required:
-            raise ContractError(f"{field} is required")
-        return
-    if not isinstance(value, str):
-        raise ContractError(f"{field} must be a string")
-    if required and not value.strip():
-        raise ContractError(f"{field} must not be empty")
-    if len(value) > maximum:
-        raise ContractError(f"{field} exceeds maximum length {maximum}")
-
-
 def parse_request(raw: bytes) -> dict[str, Any]:
     """Parse and strictly validate one canonical request payload."""
     if not isinstance(raw, (bytes, bytearray)):

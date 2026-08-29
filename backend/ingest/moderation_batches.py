@@ -166,6 +166,7 @@ if not (LEASE_SECONDS > SERVICE_TIMEOUT > PROVIDER_TIMEOUT > 0):  # pragma: no c
     raise RuntimeError("timeout invariant violated: lease > service > provider required")
 
 RETRY_DELAYS = (30, 120, 600)
+MAX_ATTEMPTS = 5
 
 
 class ClaimedBatch:
@@ -177,6 +178,7 @@ class ClaimedBatch:
         self.request_sha256 = batch.request_sha256
         self.lease_epoch = batch.lease_epoch
         self.lease_expires_at = batch.lease_expires_at
+        self.attempts = batch.attempts
         self.items = [
             {"ordinal": it.ordinal, "signal_id": it.signal_id, "input_sha256": it.input_sha256}
             for it in batch.items.all()
@@ -234,6 +236,7 @@ def claim_next_batch(worker_id: str, *, lease_seconds: int = LEASE_SECONDS):
                 lease_owner=worker_id,
                 lease_expires_at=now + timedelta(seconds=lease_seconds),
                 lease_epoch=new_epoch,
+                attempts=candidate.attempts + 1,
             )
             if changed != 1:
                 continue  # raced; try next candidate
@@ -265,6 +268,9 @@ def record_batch_failure(
             or fresh.lease_expires_at <= now
         ):
             return False
+        if retryable and fresh.attempts >= MAX_ATTEMPTS:
+            # Retry ladder exhausted: park the batch for operator attention.
+            retryable = False
         if retryable:
             fresh.status = ModerationBatch.Status.RETRY_WAIT
             fresh.next_attempt_at = now + timedelta(
@@ -291,10 +297,11 @@ def record_batch_failure(
 
 
 class ApplyResult:
-    def __init__(self, ok: bool, error_code: str = "", detail: str = ""):
+    def __init__(self, ok: bool, error_code: str = "", detail: str = "", replayed: bool = False):
         self.ok = ok
         self.error_code = error_code
         self.error = detail
+        self.replayed = replayed
 
 
 def _dec_for(decisions, signal_id):
@@ -304,8 +311,10 @@ def _dec_for(decisions, signal_id):
     return None
 
 
-def _result(ok, code="", detail=""):
-    return ApplyResult(ok=ok, error_code=code, detail=detail or code)
+def _result(ok, code="", detail="", replayed=False):
+    res = ApplyResult(ok=ok, error_code=code, detail=detail or code)
+    res.replayed = replayed
+    return res
 
 
 def apply_batch_response(batch_id: int, *, raw_response: bytes, worker_id: str,
@@ -339,7 +348,8 @@ def apply_batch_response(batch_id: int, *, raw_response: bytes, worker_id: str,
         # Idempotent replay: an already committed identical response is a no-op.
         if fresh.status == ModerationBatch.Status.COMPLETED:
             if fresh.response_sha256 == response_digest:
-                return _result(True)
+                res = _result(True, replayed=True)
+                return res
             return _result(False, "already_completed")
 
         if (
@@ -352,6 +362,8 @@ def apply_batch_response(batch_id: int, *, raw_response: bytes, worker_id: str,
             return _result(False, "not_lease_owner")
 
         request_bytes = canonical_json_bytes(fresh.request_json)
+        if sha256_hex(request_bytes) != fresh.request_sha256:
+            return _result(False, "request_conflict")
         try:
             parsed = parse_service_response(raw_response, request_bytes)
         except ContractError as exc:
@@ -401,16 +413,23 @@ def apply_batch_response(batch_id: int, *, raw_response: bytes, worker_id: str,
             if sig.moderation == Signal.Moderation.APPROVED:
                 SignalPublicationJob.objects.get_or_create(signal=sig)
 
-        fresh.status = ModerationBatch.Status.COMPLETED
-        fresh.completed_at = now
-        fresh.response_json = parsed
-        fresh.response_sha256 = response_digest
-        fresh.lease_owner = ""
-        fresh.lease_expires_at = None
-        fresh.save(update_fields=[
-            "status", "completed_at", "response_json",
-            "response_sha256", "lease_owner", "updated_at",
-        ])
+        # R2: CAS the completion — a concurrently bumped epoch/owner aborts here.
+        completed = ModerationBatch.objects.filter(
+            pk=fresh.pk,
+            status=ModerationBatch.Status.IN_FLIGHT,
+            lease_owner=worker_id,
+            lease_epoch=lease_epoch,
+        ).update(
+            status=ModerationBatch.Status.COMPLETED,
+            completed_at=now,
+            response_json=parsed,
+            response_sha256=response_digest,
+            lease_owner="",
+            lease_expires_at=None,
+        )
+        if completed != 1:
+            transaction.set_rollback(True)
+            return _result(False, "fence_lost")
 
         # Amendment A8: dispatch advance is run-scoped, not batch-scoped.
         if fresh.ingest_run_id is not None:
@@ -421,13 +440,7 @@ def apply_batch_response(batch_id: int, *, raw_response: bytes, worker_id: str,
             if remaining == 0:
                 ModerationDispatch.objects.filter(
                     ingest_run_id=fresh.ingest_run_id,
-                    status__in=(
-                        ModerationDispatch.Status.QUEUED,
-                        ModerationDispatch.Status.SENDING,
-                        ModerationDispatch.Status.RETRYING,
-                        ModerationDispatch.Status.ACCEPTED,
-                    ),
-                ).update(status=ModerationDispatch.Status.ACCEPTED)
+                ).update(status=ModerationDispatch.Status.MODERATED)
 
         logger.info(
             "moderation batch applied: batch=%s decisions=%d ok=True",

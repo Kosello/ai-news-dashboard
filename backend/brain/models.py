@@ -166,6 +166,8 @@ class ModerationDispatch(TimeStampedModel):
         ACCEPTED = 'accepted', 'Accepted'
         RETRYING = 'retrying', 'Retrying'
         FAILED = 'failed', 'Failed'
+        # Terminal after batch completion, set only by the moderation worker (R3).
+        MODERATED = 'moderated', 'Moderated'
 
     ingest_run = models.OneToOneField(IngestRun, on_delete=models.CASCADE, related_name='moderation_dispatch')
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
