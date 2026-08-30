@@ -67,21 +67,40 @@ class Command(BaseCommand):
     help = "Run the private moderation classifier service"
 
     def add_arguments(self, parser):
+        parser.add_argument("--host", default="0.0.0.0")
         parser.add_argument("--port", type=int, default=8090)
+        parser.add_argument(
+            "--concurrency", type=int, default=2,
+            help="Max concurrent classify requests (thread pool size)",
+        )
 
     def handle(self, *args, **opts):
-        if not getattr(settings, "MODERATION_SERVICE_TOKEN", ""):
-            raise CommandError(
-                "MODERATION_SERVICE_TOKEN is empty; refusing to start (fail closed)"
-            )
-        httpd = ThreadingHTTPServer(("0.0.0.0", opts["port"]), Handler)
+        # Load the bearer token from the mounted read-only file (fail closed).
+        token_path = getattr(
+            settings, "MODERATION_SERVICE_TOKEN_FILE", ""
+        ) or "/run/secrets/moderation-service-token"
+        try:
+            token = open(token_path, "r", encoding="utf-8").read().strip()
+        except OSError as exc:
+            raise CommandError(f"token file unreadable: {exc}") from exc
+        if not token or token.upper().startswith("INSECURE"):
+            raise CommandError("service token empty/insecure; refusing to start")
+        settings.MODERATION_SERVICE_TOKEN = token
+
+        host = opts.get("host", "0.0.0.0")
+        concurrency = max(1, int(opts.get("concurrency", 2)))
+        handler_cls = Handler
+        # bound concurrent classify requests
+        handler_cls.concurrency_limit = threading.BoundedSemaphore(concurrency)
+
+        httpd = ThreadingHTTPServer((host, opts["port"]), handler_cls)
 
         def _term(signum, frame):
             threading.Thread(target=httpd.shutdown, daemon=True).start()
 
         signal.signal(signal.SIGTERM, _term)
         signal.signal(signal.SIGINT, _term)
-        self.stdout.write(f"moderation-service listening on :{opts['port']}")
+        self.stdout.write(f"moderation-service listening on {host}:{opts['port']}")
         httpd.serve_forever(poll_interval=0.2)
         httpd.server_close()
         self.stdout.write("moderation-service stopped")
