@@ -228,6 +228,20 @@ def settings_view(request):
 
 
 @api_view(['GET'])
+def health_view(request):
+    """Cheap liveness probe: process up + DB reachable. No heavy serialization."""
+    from django.db import connection
+
+    from django.http import JsonResponse
+
+    try:
+        with connection.cursor() as cur:
+            cur.execute("SELECT 1")
+        return JsonResponse({"status": "ok", "db": True})
+    except Exception:
+        return JsonResponse({"status": "degraded", "db": False}, status=503)
+
+
 def queue_view(request):
     """Moderation queue status + preview for the dashboard header.
 
