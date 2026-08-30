@@ -176,6 +176,7 @@ class ClaimedBatch:
         self.batch_id = batch.pk
         self.request_id = batch.request_id
         self.request_sha256 = batch.request_sha256
+        self.request_bytes = canonical_json_bytes(batch.request_json)
         self.lease_epoch = batch.lease_epoch
         self.lease_expires_at = batch.lease_expires_at
         self.attempts = batch.attempts

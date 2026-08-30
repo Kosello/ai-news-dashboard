@@ -93,19 +93,26 @@ def _finish_dispatch(dispatch, response=None, error=None):
 
 
 def process_one_dispatch(dispatch) -> str:
-    from ingest.moderation_webhook import send_moderation_webhook
+    """Task 15: the mixed worker no longer talks to Hermes.
 
-    try:
-        response = send_moderation_webhook(
-            dispatch.ingest_run_id,
-            dispatch.pk,
-            timeout=45,
-        )
-    except Exception as exc:  # transport errors become durable dispatch facts
-        _finish_dispatch(dispatch, error=exc)
-        return "moderation_dispatch_failed"
-    _finish_dispatch(dispatch, response=response)
-    return "moderation_dispatched"
+    Dispatch completion is owned by the durable batch pipeline: the moderation
+    worker claims batches, and apply_batch_response marks the dispatch MODERATED
+    when its run has no undecided Signals left. This coordinator only seeds the
+    first immutable batch for an enabled dispatch; retries/expiry stay fenced
+    in ingest.moderation_batches.
+    """
+    from django.conf import settings as dj_settings
+
+    if not getattr(dispatch, "execution_enabled", False):
+        # Legacy (execution_enabled=False) dispatch rows are historical only.
+        return "moderation_dispatch_skipped"
+    from ingest.moderation_batches import create_next_batch
+
+    batch = create_next_batch(dispatch.pk)
+    if batch is None:
+        # either all decided (apply marks MODERATED) or nothing claimable
+        return "moderation_dispatch_idle"
+    return "moderation_batch_created"
 
 
 def _claim_job(model, statuses, worker_id):

@@ -26,16 +26,23 @@ class ContentWorkerTests(TestCase):
         SignalPublicationJob.objects.create(signal=signal)
         dispatch = ModerationDispatch.objects.create(ingest_run=run)
 
-        with patch("ingest.moderation_webhook.send_moderation_webhook") as send:
-            send.return_value = {"status": 202, "delivery_id": "delivery-1"}
-            result = run_once("worker-one")
+        # Task 15: the mixed worker no longer calls Hermes; dispatch is
+        # execution_enabled=False here (historical), so it is skipped.
+        result = run_once("worker-one")
 
-        self.assertEqual(result, "moderation_dispatched")
+        self.assertEqual(result, "moderation_dispatch_skipped")
+
         dispatch.refresh_from_db()
-        self.assertEqual(dispatch.status, ModerationDispatch.Status.ACCEPTED)
-        self.assertEqual(dispatch.delivery_id, "delivery-1")
+        # execution_enabled=False dispatches are never advanced to ACCEPTED or
+        # MODERATED by the batch pipeline; they remain legacy rows.
+        self.assertIn(
+            dispatch.status,
+            (ModerationDispatch.Status.SENDING, ModerationDispatch.Status.QUEUED),
+        )
+        # Task 15: no Hermes webhook — delivery_id is no longer written by the
+        # content worker; it keeps its previous value (empty for new runs).
+        self.assertNotEqual(dispatch.delivery_id, "delivery-1")
         self.assertEqual(SignalPublicationJob.objects.get(signal=signal).status, SignalPublicationJob.Status.QUEUED)
-        send.assert_called_once()
 
     @patch("ingest.content_worker._publish_signal")
     @patch("brain.client.BrainClient")
