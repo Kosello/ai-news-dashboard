@@ -37,13 +37,18 @@ def resolve_api_key(base_url=''):
     bridge_route = 'hermes-brain' in (base_url or '') or os.environ.get('BRAIN_PROVIDER') == 'pi-hermes-bridge'
     candidates = []
     if bridge_route:
+        # S1: while the pi-hermes-bridge route is active the only credential
+        # is the bridge token. Ollama Cloud env/file fallbacks are skipped so
+        # removing OLLAMA_API_KEY from dashboard envs can never change brain
+        # behaviour (Task 16/Gate C).
         candidates.append(lambda: read_key_file(Path.home() / '.hermes' / 'pi-hermes-bridge.env', 'BRIDGE_TOKEN'))
-    candidates.extend([
-        lambda: os.environ.get('OLLAMA_API_KEY', ''),
-        lambda: (Path.home() / '.hermes' / 'ollama_api_key.txt').read_text().strip(),
-        lambda: (Path.home() / '.ollama-cloud-api-key.txt').read_text().strip(),
-        lambda: read_key_file(Path.home() / '.hermes' / 'pi-hermes-bridge.env', 'BRIDGE_TOKEN'),
-    ])
+    else:
+        candidates.extend([
+            lambda: os.environ.get('OLLAMA_API_KEY', ''),
+            lambda: (Path.home() / '.hermes' / 'ollama_api_key.txt').read_text().strip(),
+            lambda: (Path.home() / '.ollama-cloud-api-key.txt').read_text().strip(),
+            lambda: read_key_file(Path.home() / '.hermes' / 'pi-hermes-bridge.env', 'BRIDGE_TOKEN'),
+        ])
     for candidate in candidates:
         try:
             value = candidate()

@@ -39,12 +39,14 @@ services:
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-key:/run/secrets/pc-tts-key:ro
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-known-hosts:/run/secrets/pc-tts-known-hosts:ro
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pi-pc-control-token:/run/secrets/pi-pc-control-token:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     command:
       - sh
       - -c
       - >-
-        python manage.py migrate --noinput
-        && python manage.py collectstatic --noinput
+        python manage.py collectstatic --noinput
         && exec python manage.py runserver 0.0.0.0:8000
     restart: unless-stopped
     healthcheck:
@@ -102,8 +104,7 @@ services:
       - sh
       - -c
       - >-
-        python manage.py migrate --noinput
-        && exec python manage.py run_briefing_worker --poll-seconds 2
+        exec python manage.py run_briefing_worker --poll-seconds 2
     depends_on:
       backend:
         condition: service_healthy
@@ -116,8 +117,7 @@ services:
       - sh
       - -c
       - >-
-        python manage.py migrate --noinput
-        && exec python manage.py run_content_worker --poll-seconds 2
+        exec python manage.py run_content_worker --poll-seconds 2
 
   frontend:
     image: node:22-bookworm-slim
@@ -155,5 +155,106 @@ services:
       retries: 5
       start_period: 30s
 
+  migrate:
+    build:
+      context: ${AI_NEWS_DEV_SOURCE:-.}
+      dockerfile: Dockerfile.backend
+    env_file:
+      - ${AI_NEWS_DEV_ENV_FILE:-.env}
+    environment:
+      DATABASE_PATH: /data/db.sqlite3
+      MEDIA_ROOT: /data/media
+    working_dir: /app
+    entrypoint: []
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
+      - /mnt/user/appdata/ai-news-dashboard-dev/data:/data
+    command:
+      - sh
+      - -c
+      - >-
+        python manage.py migrate --noinput
+        && python manage.py collectstatic --noinput
+    restart: "no"
+
+  moderation-service:
+    build:
+      context: ${AI_NEWS_DEV_SOURCE:-.}
+      dockerfile: Dockerfile.backend
+    working_dir: /app
+    entrypoint: []
+    # NO env_file (S2), no host port, no /data. Secret files only, read-only.
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings
+      MODERATION_SERVICE_TOKEN_FILE: /run/secrets/moderation-service-token
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/moderation-service-token:/run/secrets/moderation-service-token:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/ollama-cloud-api-key:/run/secrets/ollama-cloud-api-key:ro
+    command:
+      - sh
+      - -c
+      - >-
+        exec python manage.py run_moderation_service
+        --host 0.0.0.0 --port 8090 --concurrency 2
+    networks:
+      - moderation-control
+      - moderation-egress
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=4)
+      interval: 30s
+      timeout: 8s
+      retries: 5
+      start_period: 15s
+
+  moderation-worker:
+    build:
+      context: ${AI_NEWS_DEV_SOURCE:-.}
+      dockerfile: Dockerfile.backend
+    working_dir: /app
+    entrypoint: []
+    # Standalone definition (S2): no extends, no env_file — only explicit env.
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings
+      DATABASE_PATH: /data/db.sqlite3
+      MEDIA_ROOT: /data/media
+      STATIC_ROOT: /data/static
+      ALLOWED_HOSTS: "backend,localhost"
+      MODERATION_SERVICE_URL: http://moderation-service:8090
+      MODERATION_SERVICE_TOKEN_FILE: /run/secrets/moderation-service-token
+      MODERATION_WORKER_ENABLED: "1"
+      MODERATION_WORKER_HEARTBEAT: /data/moderation-worker-heartbeat
+      MODERATION_WRITES_ENABLED: "${MODERATION_WRITES_ENABLED:-0}"
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
+      - /mnt/user/appdata/ai-news-dashboard-dev/data:/data
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/moderation-service-token:/run/secrets/moderation-service-token:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      moderation-service:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - >-
+        exec python manage.py run_moderation_worker --poll-seconds 3
+    networks:
+      - default
+      - moderation-control
+    restart: unless-stopped
+
 volumes:
   ai-news-dashboard-dev-node-modules:
+
+networks:
+  moderation-control:
+    internal: true
+  moderation-egress:
