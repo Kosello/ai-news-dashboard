@@ -270,6 +270,19 @@ def content_status_for_run(run_id) -> dict:
     ).count()
     dispatch = ModerationDispatch.objects.filter(ingest_run_id=run_id).first()
     dispatch_status = dispatch.status if dispatch else "none"
+    # Local coordination state (Task 17): a typed, run-scoped view of the
+    # durable moderation path. 'blocked' = moderation exhausted its bounded
+    # attempts and needs operator action, not an automatic retry.
+    if dispatch is None:
+        dispatch_state = "none"
+    elif dispatch.status in (
+        ModerationDispatch.Status.FAILED,
+        ModerationDispatch.Status.MODERATED,
+    ):
+        dispatch_state = "blocked" if dispatch.attempts >= 5 else dispatch.status
+    else:
+        dispatch_state = "waiting"
+    raw_error = (dispatch.last_error if dispatch else "") or ""
     return {
         "run_id": int(run_id),
         "pending": pending,
@@ -277,6 +290,11 @@ def content_status_for_run(run_id) -> dict:
         "publication_pending": publication,
         "publication_failed": publication_failed,
         "dispatch_status": dispatch_status,
-        "dispatch_error": dispatch.last_error if dispatch else "",
+        "dispatch_attempts": dispatch.attempts if dispatch else 0,
+        "batch_retry_at": (
+            dispatch.next_attempt_at.isoformat() if dispatch and dispatch.next_attempt_at else None
+        ),
+        "dispatch_state": dispatch_state,
+        "dispatch_error": raw_error[:300],
         "ready": pending == 0 and reviewing == 0 and publication == 0,
     }

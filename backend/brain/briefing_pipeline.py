@@ -43,6 +43,9 @@ from ingest.pipeline import run_ingest
 logger = logging.getLogger(__name__)
 
 
+WAITING_FOR_MODERATION_MESSAGE = "Waiting for local moderation"
+
+
 class BriefingContentDeferred(RuntimeError):
     """The job was returned to the queue while content settles."""
 
@@ -85,7 +88,8 @@ def _ensure_content_ready(job_id, worker_id: str):
         worker_id,
         stage=stage,
         message=(
-            "Waiting for Hermes moderation" if stage == BriefingJob.Stage.WAITING_FOR_MODERATION
+            WAITING_FOR_MODERATION_MESSAGE
+            if stage == BriefingJob.Stage.WAITING_FOR_MODERATION
             else "Waiting for approved Stories to be published"
         ),
         details=status,
