@@ -941,3 +941,12 @@ Remaining debt, priority order:
 nightly cron intact (03:10 `schedule_daily_briefing --minutes 15`, jetson routing); dev stack
 workers all fresh; gates: run-858 consumed, run-861/862/863 chains authorized for this
 briefing chain only - default remains execution_enabled=False for new dispatches.
+---
+
+## Session record 2026-08-31 evening (fix-4 sweep)
+
+- Item 1 (commit 565114e): moderation worker treats SQLite locks as retryable — claim lock swallowed with warning, apply lock parks the batch on the existing 30/120/600s retry ladder instead of stranding the lease IN_FLIGHT. Tests: 2 new, 16/16 green.
+- Item 2 (commit a1f87dd): all three workers now write liveness heartbeat files; compose healthchecks flag stale heartbeats as unhealthy (60s interval, 300s freshness, 3 retries); NAS watchdog cron (every 5 min) restarts unhealthy dev-stack containers — closes the "husk container" gap (Docker restart policies never act on health status).
+- Item 3 (commits bd9cb6c + c05e699): manual-briefing TTS routing switch — BriefingJob.kind (daily/nightly) + per-job tts_prefer_host; manual jobs route PC by default (Setting `manual_briefing_tts_host`, values pc/jetson/auto, exposed in the dashboard Options panel); nightly cron enqueues kind=nightly which keeps the env default (jetson, 3–6am window). Idempotency keys now include kind, so a manual request can never reuse the cron's job. Backend 241/241 green incl. 6 new routing tests; API tests 9/9 green.
+- Item 4 (no repo commit — Pi system change, reversible): pirate-hourly-backup (whole-Pi rsync to NAS root@192.168.1.2, hourly at :13) was unbounded — the recurring btrfs D-state/IO storm that kept locking SQLite. Added --bwlimit=8192 (8 MiB/s) to both rsync invocations in /usr/local/sbin/pirate-hourly-backup on the Pi; original kept at /usr/local/sbin/pirate-hourly-backup.pre-bwlimit-20260831T185718Z. Coverage/schedule untouched; next-hourly run will validate under real load.
+- Known follow-ups: tonight's 03:10 nightly briefing will hit the execution_enabled gate (default False) unless opened; run-640 untouched; prod untouched.
