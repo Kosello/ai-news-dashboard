@@ -1,5 +1,7 @@
 from unittest.mock import Mock
 
+from django.db.utils import OperationalError
+
 from django.test import TestCase
 
 from brain.job_errors import (
@@ -70,6 +72,27 @@ class JobErrorTests(TestCase):
         self.assertIn('resume_chunks', SAFE_AUTOMATIC_ACTIONS)
         self.assertNotIn('modify_compose', SAFE_AUTOMATIC_ACTIONS)
         self.assertNotIn('touch_production', SAFE_AUTOMATIC_ACTIONS)
+
+
+class DatabaseContentionClassificationTests(TestCase):
+    def test_database_locked_is_retryable(self):
+        from brain.job_errors import classify_job_error
+        failure = classify_job_error(OperationalError('database is locked'), stage='waiting_for_moderation')
+        self.assertEqual(failure.code, 'DATABASE_LOCKED')
+        self.assertTrue(failure.retryable)
+        self.assertIn('retry_stage', failure.available_actions)
+
+    def test_generic_operational_error_is_retryable(self):
+        from brain.job_errors import classify_job_error
+        failure = classify_job_error(OperationalError('unable to open database file'), stage='composing')
+        self.assertEqual(failure.code, 'DATABASE_LOCKED')
+        self.assertTrue(failure.retryable)
+
+    def test_other_db_errors_keep_generic_fallback(self):
+        from brain.job_errors import classify_job_error
+        failure = classify_job_error(RuntimeError('boom'), stage='composing')
+        self.assertEqual(failure.code, 'GENERATION_FAILED')
+        self.assertFalse(failure.retryable)
 
 
 class UpstreamContentFailureTests(TestCase):

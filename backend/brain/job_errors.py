@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from django.db.utils import OperationalError
+
 from brain.client import BrainClient
 
 # These are safe only when explicitly selected by the existing retry workflow.
@@ -78,6 +80,11 @@ def classify_job_error(exc: Exception, stage: str = "") -> JobFailure:
         return JobFailure("NO_FRESH_STORIES", message, stage, True, ("retry_stage",), {})
     if "wav" in lowered or "audio" in lowered:
         return JobFailure("WAV_INVALID", message, stage, True, ("resume_chunks",), {})
+    if isinstance(exc, OperationalError) or "database is locked" in lowered:
+        # SQLite contention is transient by nature (short transactions, 20 s
+        # timeout elsewhere); parking the job back in the retry queue is the
+        # correct recovery, never a permanent failure.
+        return JobFailure("DATABASE_LOCKED", message, stage, True, ("retry_stage",), {})
     return JobFailure("GENERATION_FAILED", message, stage, False, (), {})
 
 
