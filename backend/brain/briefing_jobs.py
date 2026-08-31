@@ -32,6 +32,8 @@ DEFAULT_STALE_AFTER = timedelta(minutes=25)
 DEFAULT_WORKER_ID = f"inline-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
 CONTENT_WAIT_TIMEOUT = timedelta(minutes=30)
 WAIT_RETRY_DELAY = timedelta(seconds=15)
+BRIEFING_RETRY_DELAYS = (30, 120, 600)
+BRIEFING_MAX_ATTEMPTS = 5
 WAIT_MAX_RETRY_DELAY = timedelta(minutes=2)
 
 
@@ -438,6 +440,43 @@ def requeue_job(job_id, *, event_type: str, message: str) -> BriefingJob:
             "error_code", "error_message", "error_details", "retry_count",
         ])
         _append_job_event_locked(job, event_type, message)
+        return job
+
+
+def park_retryable_failure(job_id) -> BriefingJob | None:
+    """Park a retryable failure back into the durable retry queue with backoff.
+
+    Called by the pipeline after the FAILED transition has been persisted so the
+    factual failure trail (error fields + audit event) survives on the job row;
+    automatic retry never needs a manual requeue again.  Jobs that exhausted
+    ``BRIEFING_MAX_ATTEMPTS`` stay FAILED and keep their diagnosis.
+    """
+    with transaction.atomic():
+        job = BriefingJob.objects.select_for_update().get(pk=job_id)
+        if job.status != BriefingJob.Status.FAILED:
+            return None
+        if not job.retryable:
+            return None
+        if job.retry_count >= BRIEFING_MAX_ATTEMPTS:
+            return None
+        delay = BRIEFING_RETRY_DELAYS[min(job.retry_count, len(BRIEFING_RETRY_DELAYS) - 1)]
+        job.status = BriefingJob.Status.RETRYING
+        job.stage = BriefingJob.Stage.QUEUED
+        job.started_at = None
+        job.heartbeat_at = None
+        job.worker_id = ""
+        job.completed_at = None
+        job.next_attempt_at = timezone.now() + timedelta(seconds=delay)
+        job.retry_count += 1
+        job.save(update_fields=[
+            "status", "stage", "started_at", "heartbeat_at", "worker_id",
+            "completed_at", "next_attempt_at", "retry_count",
+        ])
+        _append_job_event_locked(
+            job, "retry_scheduled",
+            f"Retryable failure parked for automatic retry in {delay}s "
+            f"(attempt {job.retry_count}/{BRIEFING_MAX_ATTEMPTS})",
+        )
         return job
 
 

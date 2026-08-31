@@ -10,8 +10,10 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from brain.briefing_jobs import (
+    BRIEFING_MAX_ATTEMPTS,
     acquire_worker_lease,
     claim_next_job,
+    park_retryable_failure,
     recover_stale_jobs,
     transition_job,
 )
@@ -178,6 +180,49 @@ class BriefingQueueTests(TestCase):
         self.assertTrue(stale.retryable)
         self.assertEqual(stale.events.get().event_type, 'stale_recovered')
         self.assertEqual(fresh.status, BriefingJob.Status.RUNNING)
+
+    def test_retryable_failure_is_parked_for_automatic_retry(self):
+        job = BriefingJob.objects.create(
+            idempotency_key='retry-park',
+            status=BriefingJob.Status.FAILED,
+            stage=BriefingJob.Stage.FAILED,
+            retryable=True,
+            retry_count=0,
+        )
+        parked = park_retryable_failure(job.pk)
+
+        self.assertIsNotNone(parked)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, BriefingJob.Status.RETRYING)
+        self.assertEqual(job.stage, BriefingJob.Stage.QUEUED)
+        self.assertEqual(job.worker_id, '')
+        self.assertIsNotNone(job.next_attempt_at)
+        self.assertGreater(job.next_attempt_at, timezone.now())
+        self.assertEqual(job.retry_count, 1)
+        self.assertEqual(job.events.latest('sequence').event_type, 'retry_scheduled')
+
+    def test_retryable_failure_stays_failed_after_max_attempts(self):
+        job = BriefingJob.objects.create(
+            idempotency_key='retry-max',
+            status=BriefingJob.Status.FAILED,
+            stage=BriefingJob.Stage.FAILED,
+            retryable=True,
+            retry_count=BRIEFING_MAX_ATTEMPTS,
+        )
+        parked = park_retryable_failure(job.pk)
+
+        self.assertIsNone(parked)
+
+        job.refresh_from_db()
+        # Attempt budget exhausted: the failure stays terminal with its diagnosis.
+        self.assertEqual(job.status, BriefingJob.Status.FAILED)
+        self.assertIsNone(job.next_attempt_at)
+        self.assertFalse(
+            job.events.filter(event_type='retry_scheduled').exists(),
+            'no retry may be scheduled once the attempt budget is exhausted',
+        )
+
 
 
 @override_settings(BRIEFING_JOBS_ENABLED=True)

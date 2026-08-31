@@ -24,6 +24,7 @@ from brain.briefing_jobs import (
     BriefingWorkerLeaseLost,
     append_job_event,
     defer_for_content,
+    park_retryable_failure,
     require_active_job,
     transition_job,
 )
@@ -473,6 +474,9 @@ def _fail_job(job_id, worker_id: str, exc: Exception) -> BriefingJob:
         diagnose_job_error(failed)
     except Exception:  # noqa: BLE001 - factual failure remains useful without AI diagnosis
         logger.exception("Briefing job %s diagnosis failed", job_id)
+    parked = park_retryable_failure(job_id)
+    if parked is not None:
+        return parked
     return BriefingJob.objects.get(pk=job_id)
 
 

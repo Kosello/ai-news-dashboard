@@ -83,10 +83,13 @@ class BriefingWorkerTests(TestCase):
             call_command('run_briefing_worker', '--once')
 
         job.refresh_from_db()
-        self.assertEqual(job.status, BriefingJob.Status.FAILED)
-        self.assertEqual(job.stage, BriefingJob.Stage.FAILED)
+        # Retryable failures now park in RETRYING for automatic retry; the factual
+        # error fields, failed chunk, and diagnosis remain persisted on the row.
+        self.assertEqual(job.status, BriefingJob.Status.RETRYING)
+        self.assertEqual(job.stage, BriefingJob.Stage.QUEUED)
         self.assertEqual(job.error_code, 'JETSON_TIMEOUT')
         self.assertTrue(job.retryable)
+        self.assertIsNotNone(job.next_attempt_at)
         self.assertIsNone(job.completed_summary)
         self.assertEqual(VoiceSummary.objects.count(), 0)
         chunk = BriefingChunk.objects.get(job=job)
