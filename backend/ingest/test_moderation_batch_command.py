@@ -121,6 +121,7 @@ class CancelTests(_Base):
         fresh = ModerationBatch.objects.get(pk=batch.pk)
         self.assertEqual(fresh.status, ModerationBatch.Status.BLOCKED)
 
+    @override_settings(MODERATION_WRITES_ENABLED=False)
     def test_cancel_requires_writes_gate_or_explicit_force(self):
         run, d, batch = self._mk()
         ModerationBatch.objects.filter(pk=batch.pk).update(

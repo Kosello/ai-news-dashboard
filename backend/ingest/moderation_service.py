@@ -19,6 +19,7 @@ from ingest.moderation_contract import (
     ContractError,
     MAX_BODY_BYTES,
     parse_request,
+    sha256_hex,
 )
 from ingest.moderation_upstream import classify_signals
 
@@ -92,12 +93,19 @@ def handle_request(method: str, path: str, headers: dict, body: bytes) -> dict:
         decisions = classify_signals(req["signals"], request_id=request_id)
     except Exception as exc:  # upstream/parse failures: no leakage
         logger.warning("classify failed: request=%s err=%s", request_id, type(exc).__name__)
-        raise ServiceError(502, "model_output_invalid")
+        error_code = str(getattr(exc, "error_code", "model_output_invalid"))[:64]
+        detail = str(getattr(exc, "detail", ""))[:300]
+        raise ServiceError(502, error_code, detail) from exc
 
     out = json.dumps({
+        "environment": req["environment"],
+        "schema_version": req["schema_version"],
+        "provider": "ollama-cloud",
         "request_id": request_id,
+        "request_sha256": sha256_hex(body),
         "policy_version": POLICY_VERSION,
         "model": MODEL_SAFE(),
+        "tools_used": False,
         "decisions": decisions,
     }).encode()
     return {"status": 200, "body": out, "ctype": "application/json"}

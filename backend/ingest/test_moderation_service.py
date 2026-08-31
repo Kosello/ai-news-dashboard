@@ -87,6 +87,7 @@ class ServiceTests(TestCase):
 
     def test_valid_request_single_provider_call(self):
         calls = []
+        body = self._valid_body()
 
         def fake_classify(signals, request_id=""):
             calls.append((request_id, len(signals)))
@@ -96,12 +97,18 @@ class ServiceTests(TestCase):
             ]
 
         with mock.patch("ingest.moderation_service.classify_signals", fake_classify):
-            r = self._post(body=self._valid_body())
+            r = self._post(body=body)
         self.assertEqual(r["status"], 200)
         self.assertEqual(len(calls), 1)
         out = json.loads(r["body"])
         self.assertEqual(len(out["decisions"]), 2)
         self.assertEqual(out["request_id"], "req-12345678")
+        self.assertEqual(out["environment"], "development")
+        self.assertEqual(out["schema_version"], 1)
+        self.assertEqual(out["provider"], "ollama-cloud")
+        self.assertEqual(out["tools_used"], False)
+        from ingest.moderation_contract import sha256_hex
+        self.assertEqual(out["request_sha256"], sha256_hex(body))
 
     def test_invalid_model_result_502_no_pass_through(self):
         with mock.patch(
@@ -111,6 +118,21 @@ class ServiceTests(TestCase):
             r = self._post(body=self._valid_body())
         self.assertEqual(r["status"], 502)
         self.assertEqual(json.loads(r["body"])["error_code"], "model_output_invalid")
+
+    def test_typed_upstream_error_is_preserved_without_secret_detail(self):
+        class FakeUpstreamError(Exception):
+            error_code = "provider_rate_limited"
+            detail = "status=429"
+
+        with mock.patch(
+            "ingest.moderation_service.classify_signals",
+            mock.Mock(side_effect=FakeUpstreamError()),
+        ):
+            r = self._post(body=self._valid_body())
+        self.assertEqual(r["status"], 502)
+        body = json.loads(r["body"])
+        self.assertEqual(body["error_code"], "provider_rate_limited")
+        self.assertEqual(body["detail"], "status=429")
 
     def test_healthz_local_metadata_only(self):
         r = self._post(method="GET", path="/healthz", token=None, body=b"")

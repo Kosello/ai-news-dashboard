@@ -25,6 +25,7 @@ services:
       BRAIN_MAX_TOKENS: "1200"
       BRAIN_RETRIES: "1"
       BRIEFING_JOBS_ENABLED: "1"
+      MODERATION_WRITES_ENABLED: "${MODERATION_WRITES_ENABLED:-0}"
       AKS_DAILY_TTS_MODEL: "ella-v1-17b"
       AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
     working_dir: /app
@@ -84,9 +85,9 @@ services:
       BRAIN_MAX_TOKENS: "1200"
       BRAIN_RETRIES: "1"
       BRIEFING_JOBS_ENABLED: "1"
+      MODERATION_WRITES_ENABLED: "${MODERATION_WRITES_ENABLED:-0}"
       AKS_DAILY_TTS_MODEL: "ella-v1-17b"
       AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
-      HERMES_MODERATION_WEBHOOK_SECRET_FILE: "/run/secrets/hermes-moderation-webhook-secret"
     working_dir: /app
     entrypoint: []
     volumes:
@@ -99,7 +100,6 @@ services:
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-key:/run/secrets/pc-tts-key:ro
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-known-hosts:/run/secrets/pc-tts-known-hosts:ro
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pi-pc-control-token:/run/secrets/pi-pc-control-token:ro
-      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/hermes-moderation-webhook-secret:/run/secrets/hermes-moderation-webhook-secret:ro
     command:
       - sh
       - -c
@@ -187,6 +187,7 @@ services:
     environment:
       DJANGO_SETTINGS_MODULE: config.settings
       MODERATION_SERVICE_TOKEN_FILE: /run/secrets/moderation-service-token
+      MODERATION_PROVIDER_KEY_FILE: /run/secrets/ollama-cloud-api-key
     volumes:
       - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
       - /mnt/user/appdata/ai-news-dashboard-dev/secrets/moderation-service-token:/run/secrets/moderation-service-token:ro

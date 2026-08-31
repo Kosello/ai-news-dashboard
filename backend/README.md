@@ -50,28 +50,21 @@ The Vite dev server proxies `/api` → `127.0.0.1:8000` (see `../vite.config.js`
 - Curation settings manage non-secret provider/model options; credentials stay on the Pi
 - Admin: `/admin/` (Signal, Story, IngestRun, Setting, CurationRouteOption)
 
-## Moderation (Hermes — always on)
+## Moderation (single path)
 
-Every new signal is held as `pending`; Hermes reviews and approves/rejects.
-The development handoff is durable and does not execute a Hermes binary from
-inside the NAS container:
+Every new signal is held as `pending` until the moderation pipeline decides
+it. Django owns all moderation state; the only external dependency is the
+tiny private classifier container (`moderation-service`, model
+`deepseek-v4-flash:0731`, reachable only on the internal `moderation-control`
+network):
 
 - `python manage.py pending_signals [--as-json]` — inspect the queue
-- `python manage.py claim_pending_signals --limit N --as-json` — claim a bounded batch
-- `python manage.py moderate <id> approve|reject [--moderator NAME]` — manual decision
-- `python manage.py moderate_batch --claim-token TOKEN` — apply one complete batch
-- `python manage.py release_moderation_claim --claim-token TOKEN` — release a failed claim
-- ingestion creates a `ModerationDispatch`; the development content worker
-  sends a signed HMAC V2 event to the Pi Hermes webhook
-- Hermes receives only a development event and claims Signals through the
-  fixed dispatcher script; the route is shadow-only until the proposed policy
-  is explicitly approved
-- the approved model lane is `deepseek-v4-flash:0731` / `ollama-cloud`; it is
-  invoked with no tools for JSON-only moderation decisions
-
-Approval is intentionally fast: it queues Story publication instead of
-running classification, summarization, or deep research inline. The
-`content-worker` service performs those durable follow-up jobs.
+- `python manage.py moderate <id> approve|reject [--moderator NAME]` — manual operator decision
+- `python manage.py moderation_batch --inspect|--cancel|--requeue` — operator batch tools (write-gated, acked)
+- `python manage.py preview_moderation_batch <signal_id...> --environment development` — read-only dry-run of the exact canonical request
+- ingestion creates a `ModerationDispatch`; the content worker only tracks dispatch state (reads it for visibility), it never sends Hermes events
+- the moderation worker claims a batch with a fenced lease (epoch + expires_at), calls the classifier over HTTPS with a bearer token, validates the exact signal set, and commits the decision transactionally
+- `MODERATION_WRITES_ENABLED=0` gates all real moderation writes; enabling requires explicit operator approval
 
 ## Deep research
 

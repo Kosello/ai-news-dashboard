@@ -14,6 +14,7 @@ import json
 import logging
 import re
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -330,7 +331,13 @@ def run_ingest(run=None):
     if mode != 'auto' and Signal.objects.filter(
         ingest_run=run, moderation=Signal.Moderation.PENDING
     ).exists():
-        ModerationDispatch.objects.get_or_create(ingest_run=run)
+        ModerationDispatch.objects.get_or_create(
+            ingest_run=run,
+            # Task 17/23: dispatch eligibility follows the live-write gate, so
+            # dispatches created while writes are enabled are claimable at
+            # once; existing rows are never rewritten (review amendment M2).
+            defaults={'execution_enabled': settings.MODERATION_WRITES_ENABLED},
+        )
 
     run.status = IngestRun.Status.DONE
     run.finished_at = timezone.now()

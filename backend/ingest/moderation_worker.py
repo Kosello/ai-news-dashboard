@@ -99,7 +99,13 @@ def process_one_batch() -> bool:
     if claimed is None:
         # catch-up for run-less signals; next dispatch batch is created by the
         # coordination path after dispatch completion, so do not loop here.
-        claimed = create_catchup_batch()
+        created = create_catchup_batch()
+        if created is not None:
+            # Catch-up creation returns the database row so callers can inspect
+            # the immutable batch. Claim it through the normal fencing path
+            # before handing it to the HTTP/apply flow, which expects a
+            # ClaimedBatch view rather than a raw ModerationBatch.
+            claimed = claim_next_batch(worker_id=worker_id)
     if claimed is None:
         _touch()
         return False

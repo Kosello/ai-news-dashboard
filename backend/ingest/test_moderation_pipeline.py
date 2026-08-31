@@ -5,7 +5,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from brain.models import IngestRun, ModerationDispatch, Setting, Signal, SignalPublicationJob, Story
-from ingest.moderation_queue import apply_decisions, claim_pending_signals
+from ingest.moderation_queue import decide_signal
 from ingest.pipeline import moderate_signal, run_ingest
 
 
@@ -22,62 +22,54 @@ class ModerationQueueTests(TestCase):
             moderation=Signal.Moderation.PENDING,
         )
 
-    def test_claim_is_run_scoped_and_newest_first(self):
+    def test_decide_signal_is_run_scoped_and_atomic(self):
         run = IngestRun.objects.create()
-        self.make_signal("Older", run, timezone.now() - timedelta(hours=1))
         newest = self.make_signal("Newest", run, timezone.now())
         other = self.make_signal("Other run", IngestRun.objects.create(), timezone.now())
 
-        result = claim_pending_signals(run_id=run.pk, limit=10, claimed_by="webhook:test")
+        signal, _story, error = decide_signal(newest.pk, "approve", moderator="operator")
 
-        self.assertEqual([item["id"] for item in result["signals"]], [newest.pk, 1])
+        self.assertIsNone(error)
         newest.refresh_from_db()
         other.refresh_from_db()
-        self.assertEqual(newest.moderation, Signal.Moderation.REVIEWING)
+        self.assertEqual(newest.moderation, Signal.Moderation.APPROVED)
         self.assertEqual(other.moderation, Signal.Moderation.PENDING)
 
-    def test_decisions_are_atomic_and_approval_queues_publication(self):
+    def test_decide_signal_reject_does_not_queue_publication(self):
         run = IngestRun.objects.create()
-        first = self.make_signal("First", run)
-        second = self.make_signal("Second", run)
-        claim = claim_pending_signals(run_id=run.pk, claim_token="claim-one")
+        sig = self.make_signal("Only", run)
+        from brain.models import SignalPublicationJob
 
-        applied = apply_decisions(
-            [
-                {"id": first.pk, "decision": "approve", "reason": "material"},
-                {"id": second.pk, "decision": "reject", "reason": "low signal"},
-            ],
-            claim_token=claim["claim_token"],
-        )
+        signal, _story, error = decide_signal(sig.pk, "reject", moderator="operator")
+        self.assertIsNone(error)
+        sig.refresh_from_db()
+        self.assertEqual(sig.moderation, Signal.Moderation.REJECTED)
+        self.assertEqual(SignalPublicationJob.objects.filter(signal=sig).count(), 0)
 
-        self.assertEqual({signal.pk for signal in applied}, {first.pk, second.pk})
-        first.refresh_from_db()
-        second.refresh_from_db()
-        self.assertEqual(first.moderation, Signal.Moderation.APPROVED)
-        self.assertEqual(second.moderation, Signal.Moderation.REJECTED)
-        self.assertTrue(SignalPublicationJob.objects.filter(signal=first).exists())
-        self.assertFalse(SignalPublicationJob.objects.filter(signal=second).exists())
-
-    def test_invalid_batch_rolls_back_every_decision(self):
+    def test_decide_signal_approval_queues_publication(self):
         run = IngestRun.objects.create()
-        first = self.make_signal("First", run)
-        second = self.make_signal("Second", run)
-        claim = claim_pending_signals(run_id=run.pk, claim_token="claim-two")
+        sig = self.make_signal("Only", run)
+        from brain.models import SignalPublicationJob
 
-        with self.assertRaises(ValueError):
-            apply_decisions(
-                [
-                    {"id": first.pk, "decision": "approve"},
-                    {"id": second.pk, "decision": "maybe"},
-                ],
-                claim_token=claim["claim_token"],
-            )
+        signal, _story, error = decide_signal(sig.pk, "approve", moderator="operator")
+        self.assertIsNone(error)
+        self.assertEqual(SignalPublicationJob.objects.filter(signal=sig).count(), 1)
 
-        first.refresh_from_db()
-        second.refresh_from_db()
-        self.assertEqual(first.moderation, Signal.Moderation.REVIEWING)
-        self.assertEqual(second.moderation, Signal.Moderation.REVIEWING)
-        self.assertEqual(SignalPublicationJob.objects.count(), 0)
+    def test_decide_signal_rejects_unknown_ids(self):
+        _signal, _story, error = decide_signal(999999, "approve")
+        self.assertIn("not found", error)
+
+    def test_decide_signal_wrong_claim_refused(self):
+        run = IngestRun.objects.create()
+        sig = self.make_signal("Claimed", run)
+        sig.moderation = Signal.Moderation.REVIEWING
+        sig.moderation_claim_token = "tok-1"
+        sig.save(update_fields=["moderation", "moderation_claim_token"])
+
+        _s, _story, error = decide_signal(sig.pk, "approve", claim_token="wrong")
+        self.assertIn("owned by another moderation claim", error)
+        sig.refresh_from_db()
+        self.assertEqual(sig.moderation, Signal.Moderation.REVIEWING)
 
     @patch("ingest.pipeline.BrainClient")
     def test_legacy_moderate_command_only_queues_approval(self, brain):

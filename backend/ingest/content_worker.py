@@ -29,67 +29,21 @@ RETRY_DELAYS = (30, 120, 600)
 def _retry_delay(attempts: int) -> timedelta:
     return timedelta(seconds=RETRY_DELAYS[min(max(attempts - 1, 0), len(RETRY_DELAYS) - 1)])
 
-
 def _claim_dispatch():
-    now = timezone.now()
-    stale_cutoff = now - CLAIM_LEASE
-    with transaction.atomic():
-        ModerationDispatch.objects.filter(
-            status=ModerationDispatch.Status.SENDING,
-            updated_at__lt=stale_cutoff,
-        ).update(status=ModerationDispatch.Status.RETRYING, next_attempt_at=now)
-        ModerationDispatch.objects.filter(
-            status=ModerationDispatch.Status.ACCEPTED,
-            accepted_at__lt=now - timedelta(minutes=1),
-            ingest_run__signals__moderation__in=(
-                Signal.Moderation.PENDING,
-                Signal.Moderation.REVIEWING,
-            ),
-        ).update(status=ModerationDispatch.Status.RETRYING, next_attempt_at=now)
-        candidate = ModerationDispatch.objects.filter(
-            status__in=(ModerationDispatch.Status.QUEUED, ModerationDispatch.Status.RETRYING),
-        ).filter(
-            Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=now)
-        ).order_by("created_at", "pk").first()
-        if not candidate:
-            return None
-        changed = ModerationDispatch.objects.filter(
-            pk=candidate.pk, status=candidate.status
-        ).update(
-            status=ModerationDispatch.Status.SENDING,
-            attempts=F("attempts") + 1,
-            delivery_id=f"aks-dev-moderation-{candidate.pk}",
-            last_error="",
-            updated_at=now,
-        )
-        if changed != 1:
-            return None
-        candidate.refresh_from_db()
-        return candidate
+    """Find the next eligible dispatch WITHOUT claiming it (no writes).
 
-
-def _finish_dispatch(dispatch, response=None, error=None):
+    Legacy Hermes dispatch semantics (SENDING transitions, aks-dev-moderation-*,
+    webhook delivery receipts) were removed with the transport (Task 19). The
+    durable batch pipeline owns dispatch completion; this only orders work.
+    """
     now = timezone.now()
-    if response is not None:
-        dispatch.status = ModerationDispatch.Status.ACCEPTED
-        dispatch.accepted_at = now
-        dispatch.delivery_id = str(response.get("delivery_id") or dispatch.delivery_id)
-        dispatch.last_error = ""
-        dispatch.next_attempt_at = None
-    else:
-        message = sanitize_error_details(str(error or "moderation dispatch failed"))
-        retryable = bool(getattr(error, "retryable", True))
-        if retryable and dispatch.attempts < MAX_ATTEMPTS:
-            dispatch.status = ModerationDispatch.Status.RETRYING
-            dispatch.next_attempt_at = now + _retry_delay(dispatch.attempts)
-        else:
-            dispatch.status = ModerationDispatch.Status.FAILED
-            dispatch.next_attempt_at = None
-        dispatch.last_error = message
-    dispatch.save(update_fields=[
-        "status", "accepted_at", "delivery_id", "last_error",
-        "next_attempt_at", "updated_at",
-    ])
+    return ModerationDispatch.objects.filter(
+        status__in=(ModerationDispatch.Status.QUEUED, ModerationDispatch.Status.RETRYING),
+        execution_enabled=True,
+    ).filter(
+        Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=now)
+    ).order_by("created_at", "pk").first()
+
 
 
 def process_one_dispatch(dispatch) -> str:
@@ -126,7 +80,14 @@ def _claim_job(model, statuses, worker_id):
         )
         candidate = model.objects.filter(status__in=(statuses[0], statuses[2])).filter(
             Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=now)
-        ).order_by("created_at", "pk").first()
+        )
+        if model is SignalPublicationJob:
+            # Keep the visible feed fresh when a recovery backlog is large.
+            # Research jobs retain their FIFO ordering below.
+            candidate = candidate.order_by("-signal__published_at", "created_at", "pk")
+        else:
+            candidate = candidate.order_by("created_at", "pk")
+        candidate = candidate.first()
         if not candidate:
             return None
         changed = model.objects.filter(

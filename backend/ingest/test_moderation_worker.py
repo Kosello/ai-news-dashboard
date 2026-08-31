@@ -145,6 +145,62 @@ class WorkerTests(TestCase):
         self.assertIsNotNone(again)
         self.assertEqual(again.lease_epoch, fresh.lease_epoch + 1)
 
+    def test_runless_catchup_batch_is_claimed_before_http(self):
+        from ingest.moderation_client import Outcome
+        from ingest.moderation_contract import sha256_hex
+
+        for i in range(2):
+            Signal.objects.create(
+                source="rss",
+                url=f"https://example.com/catchup-{i}",
+                title=f"catchup-{i}",
+                text="t",
+                content_hash=(str(i) * 64),
+                published_at=timezone.now(),
+            )
+
+        sent = {}
+
+        def fake_send(request_bytes):
+            request = json.loads(request_bytes)
+            sent["request"] = request
+            response = {
+                "environment": request["environment"],
+                "model": "deepseek-v4-flash:0731",
+                "policy_version": request["policy_version"],
+                "provider": "ollama-cloud",
+                "request_id": request["request_id"],
+                "request_sha256": sha256_hex(request_bytes),
+                "schema_version": request["schema_version"],
+                "tools_used": False,
+                "decisions": [
+                    {"id": signal["id"], "decision": "approve", "reason": "ok"}
+                    for signal in request["signals"]
+                ],
+            }
+            response["_status"] = 200
+            return response
+
+        with override_settings(
+            MODERATION_WORKER_ENABLED=True,
+            MODERATION_WRITES_ENABLED=True,
+        ):
+            from ingest.moderation_worker import process_one_batch
+
+            with mock.patch("ingest.moderation_worker.send_classify_request", fake_send):
+                with mock.patch(
+                    "ingest.moderation_worker.label_from_status",
+                    mock.Mock(return_value=Outcome(ok=True, retryable=False, response_json={})),
+                ):
+                    self.assertTrue(process_one_batch())
+
+        self.assertIn("request", sent)
+        batch = ModerationBatch.objects.get(
+            coordination=ModerationBatch.CoordinationKind.CATCHUP,
+        )
+        self.assertEqual(batch.status, ModerationBatch.Status.COMPLETED)
+        self.assertEqual(SignalPublicationJob.objects.count(), 2)
+
     def test_stale_apply_after_expiry_has_no_effect(self):
         from ingest.moderation_client import Outcome
         run, d = self._mk_run()

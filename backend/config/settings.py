@@ -133,6 +133,11 @@ MODERATION_SERVICE_TOKEN_FILE = os.environ.get('MODERATION_SERVICE_TOKEN_FILE', 
 MODERATION_EXPECTED_MODEL = os.environ.get('MODERATION_EXPECTED_MODEL', 'deepseek-v4-flash:0731')
 MODERATION_POLICY_VERSION = os.environ.get('MODERATION_POLICY_VERSION', 'signal-desk-v1')
 MODERATION_WRITES_ENABLED = os.environ.get('MODERATION_WRITES_ENABLED', '0').lower() in {'1', 'true', 'yes', 'on'}
+# The durable moderation worker loop is enabled only by its dedicated Compose
+# service (env MODERATION_WORKER_ENABLED); the heartbeat file proves the loop
+# is alive (review amendment M3b — the healthcheck watches its mtime).
+MODERATION_WORKER_ENABLED = os.environ.get('MODERATION_WORKER_ENABLED', '0').lower() in {'1', 'true', 'yes', 'on'}
+MODERATION_WORKER_HEARTBEAT = os.environ.get('MODERATION_WORKER_HEARTBEAT', '/data/moderation-worker-heartbeat')
 # S4: provider key file is mounted ONLY in the moderation-service container.
 MODERATION_PROVIDER_URL = os.environ.get('MODERATION_PROVIDER_URL', 'https://ollama.com/v1')
 MODERATION_PROVIDER_KEY_FILE = os.environ.get('MODERATION_PROVIDER_KEY_FILE', '')

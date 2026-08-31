@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -24,13 +25,25 @@ class ContentWorkerTests(TestCase):
         run = IngestRun.objects.create()
         signal = self.make_signal(run=run)
         SignalPublicationJob.objects.create(signal=signal)
+        # Task 19: only execution_enabled dispatches are eligible; a disabled
+        # dispatch is invisible to the worker, which falls through to
+        # publication ("story_published"), not "moderation_dispatch_skipped".
         dispatch = ModerationDispatch.objects.create(ingest_run=run)
+        self.assertFalse(dispatch.execution_enabled)
 
-        # Task 15: the mixed worker no longer calls Hermes; dispatch is
-        # execution_enabled=False here (historical), so it is skipped.
-        result = run_once("worker-one")
+        with patch("ingest.content_worker._publish_signal") as publish, \
+             patch("brain.client.BrainClient"):
+            def fake_publish(_brain, current_signal, _context, _run):
+                current_signal.processed = True
+                current_signal.save(update_fields=["processed", "updated_at"])
+                return Story.objects.create(
+                    title="Disabled-dispatch fallthrough story",
+                    published_at=current_signal.published_at,
+                )
+            publish.side_effect = fake_publish
+            result = run_once("worker-one")
 
-        self.assertEqual(result, "moderation_dispatch_skipped")
+        self.assertEqual(result, "story_published")
 
         dispatch.refresh_from_db()
         # execution_enabled=False dispatches are never advanced to ACCEPTED or
@@ -42,7 +55,27 @@ class ContentWorkerTests(TestCase):
         # Task 15: no Hermes webhook — delivery_id is no longer written by the
         # content worker; it keeps its previous value (empty for new runs).
         self.assertNotEqual(dispatch.delivery_id, "delivery-1")
-        self.assertEqual(SignalPublicationJob.objects.get(signal=signal).status, SignalPublicationJob.Status.QUEUED)
+        job = SignalPublicationJob.objects.get(signal=signal)
+        self.assertEqual(job.status, SignalPublicationJob.Status.COMPLETED)
+
+    def test_enabled_dispatch_seeds_the_next_moderation_batch(self):
+        run = IngestRun.objects.create()
+        signal = self.make_signal(
+            run=run, moderation=Signal.Moderation.PENDING
+        )
+        ModerationDispatch.objects.create(
+            ingest_run=run, execution_enabled=True
+        )
+
+        result = run_once("worker-five")
+
+        self.assertEqual(result, "moderation_batch_created")
+        signal.refresh_from_db()
+        self.assertEqual(signal.moderation, Signal.Moderation.REVIEWING)
+        from brain.models import ModerationBatch
+        self.assertTrue(
+            ModerationBatch.objects.filter(ingest_run_id=run.pk).exists()
+        )
 
     @patch("ingest.content_worker._publish_signal")
     @patch("brain.client.BrainClient")
@@ -96,6 +129,36 @@ class ContentWorkerTests(TestCase):
         self.assertEqual(job.status, SignalPublicationJob.Status.RETRYING)
         self.assertTrue(job.next_attempt_at)
         publish.assert_called_once()
+
+    @patch("ingest.content_worker._publish_signal")
+    @patch("brain.client.BrainClient")
+    def test_newer_publication_is_claimed_before_recovery_backlog(self, brain, publish):
+        older = self.make_signal("Older publication")
+        newer = self.make_signal("Newer publication")
+        older.published_at = timezone.now() - timedelta(days=2)
+        older.save(update_fields=["published_at", "updated_at"])
+        newer.published_at = timezone.now()
+        newer.save(update_fields=["published_at", "updated_at"])
+        SignalPublicationJob.objects.create(signal=older)
+        SignalPublicationJob.objects.create(signal=newer)
+
+        story = Story.objects.create(title="Newest story", published_at=newer.published_at)
+
+        def fake_publish(_brain, signal, _context, _run):
+            signal.processed = True
+            signal.save(update_fields=["processed", "updated_at"])
+            story.signals.add(signal)
+            return story
+
+        publish.side_effect = fake_publish
+        result = run_once("newest-first-worker")
+
+        self.assertEqual(result, "story_published")
+        newer.refresh_from_db()
+        older.refresh_from_db()
+        self.assertTrue(newer.processed)
+        self.assertFalse(older.processed)
+        brain.assert_called_once()
 
 
     def test_stale_worker_cannot_finish_reclaimed_publication_job(self):
