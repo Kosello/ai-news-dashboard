@@ -18,6 +18,22 @@ from brain.briefing_jobs import (
 from brain.briefing_pipeline import execute_briefing_job
 
 
+def _touch_heartbeat() -> None:
+    """Refresh the optional liveness heartbeat file for container healthchecks."""
+    import os
+    import time
+    path = os.environ.get("BRIEFING_WORKER_HEARTBEAT", "")
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            fh.write(str(int(time.time())))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 class Command(BaseCommand):
     help = "Claim and execute durable daily-briefing jobs from the development database queue."
 
@@ -43,6 +59,7 @@ class Command(BaseCommand):
         poll_seconds = max(0.2, float(options["poll_seconds"]))
         worker_id = f"briefing-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
         while True:
+            _touch_heartbeat()
             recovered = recover_stale_jobs()
             if recovered:
                 self.stdout.write(f"Recovered {recovered} stale briefing job(s)")

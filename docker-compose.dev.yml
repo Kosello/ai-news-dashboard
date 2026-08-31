@@ -91,6 +91,7 @@ services:
       AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
       AKS_JETSON_TTS_KNOWN_HOSTS: "/root/.ssh/known_hosts"
       AKS_BRIEFING_TTS_PREFER_HOST: "jetson"
+      BRIEFING_WORKER_HEARTBEAT: "/data/briefing-worker-heartbeat"
     working_dir: /app
     entrypoint: []
     volumes:
@@ -111,11 +112,26 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, sys, time;
+          hb = os.environ.get("BRIEFING_WORKER_HEARTBEAT", "/data/briefing-worker-heartbeat");
+          sys.exit(0 if os.path.exists(hb) and time.time() - os.path.getmtime(hb) < 300 else 1)
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
     restart: unless-stopped
 
   content-worker:
     extends:
       service: briefing-worker
+    environment:
+      BRIEFING_WORKER_HEARTBEAT: "/data/content-worker-heartbeat"
     command:
       - sh
       - -c
@@ -253,6 +269,19 @@ services:
     networks:
       - default
       - moderation-control
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, sys, time;
+          hb = os.environ.get("MODERATION_WORKER_HEARTBEAT", "");
+          sys.exit(0 if hb and os.path.exists(hb) and time.time() - os.path.getmtime(hb) < 300 else 1)
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
     restart: unless-stopped
 
 volumes:

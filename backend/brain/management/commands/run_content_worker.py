@@ -12,6 +12,22 @@ from django.core.management.base import BaseCommand
 from ingest.content_worker import run_once
 
 
+def _touch_heartbeat() -> None:
+    """Refresh the optional liveness heartbeat file for container healthchecks."""
+    import os
+    import time
+    path = os.environ.get("BRIEFING_WORKER_HEARTBEAT", "")
+    if not path:
+        return
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            fh.write(str(int(time.time())))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 class Command(BaseCommand):
     help = "Dispatch Hermes moderation and process durable Story work."
 
@@ -24,6 +40,7 @@ class Command(BaseCommand):
         poll_seconds = max(0.2, float(options["poll_seconds"]))
         worker_id = f"content-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
         while True:
+            _touch_heartbeat()
             result = run_once(worker_id)
             if result:
                 self.stdout.write(result)
