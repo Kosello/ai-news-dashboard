@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useStore } from '../store'
 
 const STAGE_LABELS = {
@@ -16,6 +16,30 @@ function timeAgo(iso) {
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours}h ago`
   return `${Math.floor(hours / 24)}d ago`
+}
+
+const STATE_LABELS = {
+  none: 'Idle',
+  waiting: 'Waiting for model review',
+  blocked: 'Blocked — needs operator',
+  failed: 'Failed',
+  moderated: 'Moderated',
+}
+
+function CopyButton({ text }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <button
+      type="button"
+      className="queue-copy-btn"
+      onClick={async () => {
+        try { await navigator.clipboard.writeText(text) } catch { /* clipboard unavailable */ }
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1500)
+      }}
+      aria-label="Copy error"
+    >{copied ? 'copied' : 'copy'}</button>
+  )
 }
 
 export function QueuePanel() {
@@ -60,6 +84,28 @@ export function QueuePanel() {
             </div>
           </div>
         </div>
+
+        {queue?.moderation && (
+          <div className="queue-moderation">
+            <div className="queue-moderation-row">
+              <span className={`queue-state queue-state--${queue.moderation.state}`}>
+                {STATE_LABELS[queue.moderation.state] || queue.moderation.state}
+              </span>
+              {queue.moderation.batch_status && <small>batch: {queue.moderation.batch_status}{queue.moderation.batch_error_code ? ` (${queue.moderation.batch_error_code})` : ''}</small>}
+              <small>attempts: {queue.moderation.attempts}</small>
+              {queue.moderation.retry_at && <small>retry {timeAgo(queue.moderation.retry_at) === 'just now' ? 'soon' : timeAgo(queue.moderation.retry_at)}</small>}
+            </div>
+            {queue.briefing_waiting_on && (
+              <small className="queue-waiting">briefing waiting on: {queue.briefing_waiting_on}</small>
+            )}
+            {queue.moderation.error && (
+              <div className="queue-note queue-note--error" role="alert">
+                <code className="queue-error-text">{queue.moderation.error}</code>
+                <CopyButton text={queue.moderation.error} />
+              </div>
+            )}
+          </div>
+        )}
 
         {activeWork === 0 ? (
           <div className="queue-empty">

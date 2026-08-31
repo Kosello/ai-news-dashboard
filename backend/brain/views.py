@@ -259,6 +259,7 @@ def health_view(request):
         return JsonResponse({"status": "degraded", "db": False}, status=503)
 
 
+@api_view(['GET'])
 def queue_view(request):
     """Moderation queue status + preview for the dashboard header.
 
@@ -289,7 +290,68 @@ def queue_view(request):
     publication = SignalPublicationJob.objects.all()
     research = StoryResearchJob.objects.all()
     dispatch = ModerationDispatch.objects.order_by('-updated_at').first()
+
+    # Task 20: durable moderation observability (no new screen).
+    from brain.models import ModerationBatch
+
+    if dispatch is None or not dispatch.execution_enabled:
+        # Task 17 semantics: disabled dispatches are invisible to the worker;
+        # the global view therefore reports 'none' unless a live dispatch exists.
+        dispatch_state = 'none' if dispatch is None else 'none'
+        dispatch_attempts = dispatch.attempts if dispatch else 0
+        dispatch_retry_at = None
+        dispatch_error = ''
+    elif dispatch.status in (
+        ModerationDispatch.Status.FAILED,
+        ModerationDispatch.Status.MODERATED,
+    ):
+        dispatch_state = 'blocked' if dispatch.attempts >= 5 else dispatch.status
+        dispatch_attempts = dispatch.attempts
+        dispatch_retry_at = (
+            dispatch.next_attempt_at.isoformat() if dispatch.next_attempt_at else None
+        )
+        dispatch_error = (dispatch.last_error or '')[:300]
+    else:
+        dispatch_state = 'waiting'
+        dispatch_attempts = dispatch.attempts
+        dispatch_retry_at = (
+            dispatch.next_attempt_at.isoformat() if dispatch.next_attempt_at else None
+        )
+        dispatch_error = (dispatch.last_error or '')[:300]
+
+    live_batch = (
+        ModerationBatch.objects.filter(ingest_run_id=dispatch.ingest_run_id)
+        .exclude(status=ModerationBatch.Status.COMPLETED)
+        .exclude(status=ModerationBatch.Status.CANCELLED)
+        .order_by('-updated_at')
+        .first()
+        if dispatch else None
+    )
+
+    pub_active = (
+        publication.filter(status__in=(
+            SignalPublicationJob.Status.QUEUED,
+            SignalPublicationJob.Status.RUNNING,
+            SignalPublicationJob.Status.RETRYING,
+        )).exists()
+    )
+    if pub_active:
+        briefing_waiting_on = 'publication'
+    elif pending.exists() or (dispatch and dispatch_state in ('waiting', 'blocked')):
+        briefing_waiting_on = 'moderation'
+    else:
+        briefing_waiting_on = None
+
     return Response({
+        'moderation': {
+            'state': dispatch_state,
+            'batch_status': live_batch.status if live_batch else None,
+            'batch_error_code': live_batch.last_error_code if live_batch else '',
+            'attempts': dispatch_attempts,
+            'retry_at': dispatch_retry_at,
+            'error': dispatch_error,
+        },
+        'briefing_waiting_on': briefing_waiting_on,
         'pending_count': pending.count(),
         'reviewing_count': Signal.objects.filter(moderation=Signal.Moderation.REVIEWING).count(),
         'publication_queued_count': publication.filter(status=SignalPublicationJob.Status.QUEUED).count(),
