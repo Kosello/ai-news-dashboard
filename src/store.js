@@ -25,6 +25,7 @@ import {
 export const useStore = create((set, get) => ({
   // Data
   stories: [],
+  totalStories: 0,
   loading: true,
   error: null,
 
@@ -105,12 +106,19 @@ export const useStore = create((set, get) => ({
   viewMode: 'list',
   setViewMode: (mode) => set({ viewMode: mode }),
 
-  // Load stories from the brain API
+  // Load stories from the brain API (paginated envelope; full list for mindmap view)
   loadStories: async () => {
     set({ loading: true, error: null })
     try {
-      const stories = await fetchStories()
-      set({ stories, loading: false })
+      const state = get()
+      const full = state.viewMode === 'mindmap'
+      const resp = await fetchStories(full ? { full: 1 } : { limit: 150 })
+      const stories = Array.isArray(resp) ? resp : (resp.items || [])
+      set({
+        stories,
+        totalStories: Array.isArray(resp) ? stories.length : resp.total,
+        loading: false,
+      })
     } catch (error) {
       set({ error: String(error.message || error), loading: false })
     }

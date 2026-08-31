@@ -16,7 +16,7 @@ from brain.routing import (
     save_curation_selection,
     validate_model_id,
 )
-from brain.serializers import StorySerializer
+from brain.serializers import StoryDetailSerializer, StoryListSerializer
 from ingest.pipeline import personal_signal_score, run_ingest
 
 logger = logging.getLogger(__name__)
@@ -25,13 +25,10 @@ logger = logging.getLogger(__name__)
 @api_view(['GET'])
 def story_list(request):
     """Feed + Must Know + trending in one endpoint.
+    Query params: category, q, trend, limit, offset, full=1."""
 
-    Query params:
-      category  — filter by category slug
-      q         — full-text-ish search over title/summary/source
-      trend     — comma-separated story ids (trending topic filter)
-    """
-    queryset = Story.objects.prefetch_related('signals').all()
+    DEFAULT_LIMIT = 120
+    queryset = Story.objects.prefetch_related('signals', 'feedback').all()
 
     category = request.query_params.get('category')
     if category and category != 'all':
@@ -52,7 +49,27 @@ def story_list(request):
             queryset = queryset.filter(pk__in=ids)
 
     stories = sorted(queryset, key=personal_signal_score, reverse=True)
-    return Response(StorySerializer(stories, many=True).data)
+
+    if request.query_params.get('full') in ('1', 'true'):
+        return Response(StoryDetailSerializer(stories, many=True).data)
+
+    try:
+        limit = max(1, min(int(request.query_params.get('limit', DEFAULT_LIMIT)), 500))
+    except (TypeError, ValueError):
+        limit = DEFAULT_LIMIT
+    try:
+        offset = max(0, int(request.query_params.get('offset', 0)))
+    except (TypeError, ValueError):
+        offset = 0
+
+    total = len(stories)
+    page = stories[offset:offset + limit]
+    return Response({
+        'items': StoryListSerializer(page, many=True).data,
+        'total': total,
+        'limit': limit,
+        'offset': offset,
+    })
 
 
 @api_view(['GET'])
@@ -62,7 +79,7 @@ def story_detail(request, pk):
         story = Story.objects.prefetch_related('signals').get(pk=pk)
     except Story.DoesNotExist:
         return Response({'detail': 'Not found.'}, status=404)
-    return Response(StorySerializer(story).data)
+    return Response(StoryDetailSerializer(story).data)
 
 
 @api_view(['GET'])

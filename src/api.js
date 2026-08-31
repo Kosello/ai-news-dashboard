@@ -25,6 +25,9 @@ export function fetchStories(params = {}) {
   if (params.category) query.set('category', params.category)
   if (params.q) query.set('q', params.q)
   if (params.trend?.length) query.set('trend', params.trend.join(','))
+  if (params.limit) query.set('limit', String(params.limit))
+  if (params.offset) query.set('offset', String(params.offset))
+  if (params.full) query.set('full', '1')
   const suffix = query.toString() ? `?${query}` : ''
   return request(`/stories/${suffix}`)
 }
