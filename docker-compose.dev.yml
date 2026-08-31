@@ -90,6 +90,7 @@ services:
       AKS_DAILY_TTS_MODEL: "ella-v1-17b"
       AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
       AKS_JETSON_TTS_KNOWN_HOSTS: "/root/.ssh/known_hosts"
+      AKS_BRIEFING_TTS_PREFER_HOST: "jetson"
     working_dir: /app
     entrypoint: []
     volumes:

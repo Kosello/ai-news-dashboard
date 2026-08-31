@@ -125,6 +125,56 @@ class DailyPromptTests(TestCase):
         self.assertTrue({story.pk for story in fresh}.issubset({story.pk for story in selected}))
 
 
+class RoutingPreferenceTests(TestCase):
+    def test_prefer_jetson_routes_jetson_first_and_does_not_wake_pc(self):
+        from brain import tts as tts_mod
+        with tempfile.TemporaryDirectory() as directory:
+            session = tts_mod.TTSRoutingSession(
+                tts_mod.JETSON_FALLBACK_MODEL,
+                prefer_host='jetson',
+            )
+            self.assertIsNone(session._preferred_route)
+            calls = []
+
+            def fake_jetson(text, output, timeout):
+                output.write_bytes(b'RIFF')
+                return {'duration_seconds': 1.0, 'bytes': 4}
+
+            def fake_pc(*args, **kwargs):
+                calls.append('pc')
+                raise AssertionError('PC must not be used when jetson preferred')
+
+            session._generate_jetson = fake_jetson
+            session._generate_pc = fake_pc
+            result = session.generate(
+                'hello', Path(directory) / 'out.wav',
+            )
+            self.assertEqual(result['route'], 'jetson')
+            self.assertEqual(calls, [])
+
+    def test_prefer_jetson_falls_back_to_wol_pc_when_jetson_fails(self):
+        from brain import tts as tts_mod
+        with tempfile.TemporaryDirectory() as directory:
+            session = tts_mod.TTSRoutingSession(
+                tts_mod.JETSON_FALLBACK_MODEL,
+                prefer_host='jetson',
+            )
+
+            def jetson_fail(*args, **kwargs):
+                raise tts_mod.TTSUnavailableError('jetson down')
+
+            session._generate_jetson = jetson_fail
+            session._generate_pc = lambda *a, **k: {'duration_seconds': 1.0, 'bytes': 4}
+            session.pc_was_online = False
+            session.wake_pc = lambda: None
+            session._wait_for_pc = lambda: True
+            result = session.generate(
+                'hello', Path(directory) / 'out.wav',
+            )
+            self.assertEqual(result['route'], 'wol_pc')
+            self.assertTrue(session.pc_woken_by_job)
+
+
 class EllaJetsonTransportTests(TestCase):
     def test_only_ella_is_available_on_jetson(self):
         self.assertEqual(JETSON_MODELS, {'ella-v1-06b'})

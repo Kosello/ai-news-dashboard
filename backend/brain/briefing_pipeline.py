@@ -36,6 +36,7 @@ from brain.tts import (
     TTSUnavailableError,
     open_briefing_tts_session,
 )
+BRIEFING_TTS_PREFER_HOST = os.environ.get("AKS_BRIEFING_TTS_PREFER_HOST", "auto").strip().lower() or "auto"
 from brain.voice import compose_daily_script
 from ingest.content_worker import content_status_for_run
 from ingest.pipeline import run_ingest
@@ -515,7 +516,11 @@ def execute_briefing_job(job_id, worker_id: str) -> BriefingJob:
 
         _ensure_owned(job_id, worker_id)
         chunks = _plan_chunks(job_id, worker_id)
-        session = open_briefing_tts_session(DAILY_MODEL, CHUNK_TIMEOUT_SECONDS)
+        session = open_briefing_tts_session(
+            DAILY_MODEL,
+            CHUNK_TIMEOUT_SECONDS,
+            prefer_host=BRIEFING_TTS_PREFER_HOST,
+        )
         try:
             for chunk in chunks:
                 _ensure_owned(job_id, worker_id)

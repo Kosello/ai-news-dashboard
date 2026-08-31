@@ -561,13 +561,22 @@ class TTSRoutingSession:
     already reachable is never shut down.
     """
 
-    def __init__(self, model: str, default_timeout: int = GENERATION_TIMEOUT):
+    def __init__(
+        self,
+        model: str,
+        default_timeout: int = GENERATION_TIMEOUT,
+        prefer_host: str = 'auto',
+    ):
         self.model = model
         self.default_timeout = default_timeout
         self.pc_was_online = pc_is_available()
         self.pc_woken_by_job = False
         self.route = ""
-        self._preferred_route: str | None = "pc" if self.pc_was_online else None
+        # prefer_host="jetson" keeps the PC asleep: generation goes Jetson-first
+        # and only falls back to a WOL-backed PC if the Jetson cannot serve.
+        self._preferred_route: str | None = None
+        if prefer_host != "jetson":
+            self._preferred_route = "pc" if self.pc_was_online else None
         self._closed = False
 
     def __enter__(self):
@@ -651,9 +660,13 @@ class TTSRoutingSession:
                 pass
 
 
-def open_briefing_tts_session(model: str = DAILY_MODEL, timeout: int = GENERATION_TIMEOUT) -> TTSRoutingSession:
+def open_briefing_tts_session(
+    model: str = DAILY_MODEL,
+    timeout: int = GENERATION_TIMEOUT,
+    prefer_host: str = 'auto',
+) -> TTSRoutingSession:
     """Open one route decision for a multi-chunk daily briefing."""
-    return TTSRoutingSession(model, timeout)
+    return TTSRoutingSession(model, timeout, prefer_host=prefer_host)
 
 
 def _generate_with_routing(text: str, output: Path, model: str, timeout: int) -> dict:
