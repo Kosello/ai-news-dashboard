@@ -23,8 +23,16 @@ from ingest.moderation_batches import (
     record_batch_failure,
 )
 from ingest.moderation_client import label_from_status, send_classify_request
+from django.db.utils import OperationalError
+
 
 logger = logging.getLogger(__name__)
+
+
+def _is_db_locked(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg
+
 
 
 def _worker_id() -> str:
@@ -95,7 +103,17 @@ def process_one_batch() -> bool:
     if not getattr(settings, "MODERATION_WORKER_ENABLED", False):
         return False
     worker_id = _worker_id()
-    claimed = claim_next_batch(worker_id=worker_id)
+    try:
+        claimed = claim_next_batch(worker_id=worker_id)
+    except OperationalError as exc:
+        # Transient SQLite lock: no batch claimed, nothing to park. Log and
+        # let the poll loop continue; the next iteration retries the claim.
+        if _is_db_locked(exc):
+            logger.warning("claim_next_batch hit a database lock; retrying next poll")
+        else:
+            logger.exception("claim_next_batch failed")
+        _touch()
+        return False
     if claimed is None:
         # catch-up for run-less signals; next dispatch batch is created by the
         # coordination path after dispatch completion, so do not loop here.
@@ -132,12 +150,23 @@ def process_one_batch() -> bool:
         _touch()
         return False
     clean = {k: v for k, v in payload.items() if k != "_status"}
-    result = apply_batch_response(
-        batch_id,
-        raw_response=json.dumps(clean).encode(),
-        worker_id=worker_id,
-        lease_epoch=lease_epoch,
-    )
+    try:
+        result = apply_batch_response(
+            batch_id,
+            raw_response=json.dumps(clean).encode(),
+            worker_id=worker_id,
+            lease_epoch=lease_epoch,
+        )
+    except OperationalError as exc:
+        # Transient SQLite lock while applying the fenced response: park the
+        # batch on the existing retry ladder instead of leaving the lease
+        # stranded IN_FLIGHT for the full lease timeout.
+        if _is_db_locked(exc):
+            _fail(batch_id, worker_id, lease_epoch, "DATABASE_LOCKED", str(exc)[:500], True)
+        else:
+            raise
+        _touch()
+        return False
     if not result.ok:
         retryable = getattr(result, "replayed", False) is False and result.error_code in (
             "contract_invalid", "model_output_invalid",

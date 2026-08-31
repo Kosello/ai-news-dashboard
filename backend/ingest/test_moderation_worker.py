@@ -252,3 +252,78 @@ class WorkerTests(TestCase):
             os.utime(hb, (old.timestamp(), old.timestamp()))
             self.assertTrue(heartbeat_is_stale(hb, max_age_seconds=60))
             self.assertTrue(heartbeat_is_stale("/nonexistent/hb", max_age_seconds=60))
+
+class WorkerLockResilienceTests(TestCase):
+    """SQLite-lock resilience: claim lock swallowed; apply lock parks via ladder."""
+
+    def _mk_run(self, n=2):
+        run = IngestRun.objects.create()
+        d = ModerationDispatch.objects.create(ingest_run=run, execution_enabled=True)
+        for i in range(n):
+            Signal.objects.create(
+                source="rss",
+                url=f"https://example.com/w{run.pk}-{i}",
+                title=f"t{i}",
+                text="t",
+                content_hash="h" * 64,
+                published_at=timezone.now(),
+                ingest_run=run,
+            )
+        return run, d
+
+    def _claim(self, batch):
+        from ingest.moderation_batches import claim_next_batch
+        return claim_next_batch(worker_id="worker-test")
+
+    def _ok_response(self, batch):
+        import json
+        from ingest.moderation_contract import canonical_json_bytes
+        req = json.loads(canonical_json_bytes(batch.request_json))
+        return {
+            "request_id": req["request_id"],
+            "policy_version": req["policy_version"],
+            "environment": req["environment"],
+            "tools_used": False,
+            "decisions": [
+                {"id": s["id"], "decision": "approve", "reason": "ok"}
+                for s in req["signals"]
+            ],
+            "_status": 200,
+        }
+
+    @override_settings(MODERATION_WORKER_ENABLED=True)
+    def test_claim_lock_is_swallowed_and_poll_continues(self):
+        from django.db.utils import OperationalError
+        from ingest.moderation_worker import process_one_batch
+        with mock.patch(
+            "ingest.moderation_worker.claim_next_batch",
+            side_effect=OperationalError("database is locked"),
+        ):
+            self.assertFalse(process_one_batch())
+
+    @override_settings(MODERATION_WORKER_ENABLED=True)
+    def test_apply_lock_parks_batch_for_retry_via_ladder(self):
+        from django.db.utils import OperationalError
+        from ingest.moderation_worker import process_one_batch
+        run, dispatch = self._mk_run(n=1)
+        batch = create_next_batch(dispatch.pk)
+        self.assertEqual(batch.status, ModerationBatch.Status.READY)
+        with mock.patch(
+            "ingest.moderation_worker._worker_id",
+            return_value="worker-test",
+        ), mock.patch(
+            "ingest.moderation_worker.claim_next_batch",
+            return_value=self._claim(batch),
+        ), mock.patch(
+            "ingest.moderation_worker.send_classify_request",
+            return_value=self._ok_response(batch),
+        ), mock.patch(
+            "ingest.moderation_worker.apply_batch_response",
+            side_effect=OperationalError("database is locked"),
+        ):
+            self.assertFalse(process_one_batch())
+        batch.refresh_from_db()
+        self.assertEqual(batch.status, ModerationBatch.Status.RETRY_WAIT)
+        self.assertIsNotNone(batch.next_attempt_at)
+        self.assertEqual(batch.last_error_code, "DATABASE_LOCKED")
+        self.assertEqual(batch.lease_owner, "")
