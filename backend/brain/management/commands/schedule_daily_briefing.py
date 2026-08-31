@@ -11,8 +11,10 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--minutes", type=int, default=15, choices=(2, 5, 15, 30))
+        parser.add_argument("--kind", type=str, default="nightly", choices=("daily", "nightly"))
 
     def handle(self, *args, **options):
-        job, reused = create_or_reuse_job(minutes=options["minutes"])
+        job_kind = options.get("kind", "nightly")
+        job, reused = create_or_reuse_job(minutes=options["minutes"], kind=job_kind)
         state = "reused" if reused else "created"
         self.stdout.write(f"{state} briefing job {job.pk} ({job.requested_minutes} min)")

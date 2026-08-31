@@ -311,3 +311,58 @@ class BriefingJobFeatureScopeTests(TestCase):
         voice = self.client.post('/api/voice/', {'minutes': 2}, format='json')
         self.assertEqual(jobs.status_code, 404)
         self.assertEqual(voice.status_code, 404)
+
+
+class BriefingRoutingTests(TestCase):
+    """Manual jobs default to PC routing; nightly cron jobs honor the env (Jetson)."""
+
+    def test_job_has_tts_prefer_host_field_with_default_empty(self):
+        job = BriefingJob.objects.create(
+            requested_minutes=15, refresh=True, idempotency_key="routing-1"
+        )
+        self.assertEqual(job.tts_prefer_host, "")
+
+    def test_create_manual_job_routes_pc(self):
+        from brain.briefing_jobs import create_or_reuse_job
+        with override_settings(BRIEFING_TTS_DEFAULT_MANUAL_HOST="pc"):
+            job, reused = create_or_reuse_job(15, refresh=True, kind="daily")
+        self.assertFalse(reused)
+        self.assertEqual(job.kind, "daily")
+        self.assertEqual(job.tts_prefer_host, "pc")
+
+    def test_create_nightly_job_routes_from_env_default_jetson(self):
+        from brain.briefing_jobs import create_or_reuse_job
+        with override_settings(BRIEFING_TTS_DEFAULT_MANUAL_HOST="pc", BRIEFING_TTS_PREFER_HOST="jetson"):
+            job, reused = create_or_reuse_job(15, refresh=True, kind="nightly")
+        self.assertFalse(reused)
+        self.assertEqual(job.kind, "nightly")
+        self.assertEqual(job.tts_prefer_host, "jetson")
+
+    def test_idempotency_key_distinguishes_kinds(self):
+        from brain.briefing_jobs import briefing_idempotency_key
+        a = briefing_idempotency_key(15, True, kind="daily")
+        b = briefing_idempotency_key(15, True, kind="nightly")
+        self.assertNotEqual(a, b)
+
+    def test_pipeline_resolves_job_route_overriding_env(self):
+        from brain.briefing_pipeline import resolve_tts_prefer_host
+        job = BriefingJob.objects.create(
+            requested_minutes=15, refresh=True, idempotency_key="routing-2",
+            tts_prefer_host="pc",
+        )
+        with override_settings(BRIEFING_TTS_PREFER_HOST="jetson"):
+            self.assertEqual(resolve_tts_prefer_host(job), "pc")
+        job2 = BriefingJob.objects.create(
+            requested_minutes=15, refresh=True, idempotency_key="routing-3",
+            tts_prefer_host="",
+        )
+        with override_settings(BRIEFING_TTS_PREFER_HOST="jetson"):
+            self.assertEqual(resolve_tts_prefer_host(job2), "jetson")
+
+    def test_manual_setting_overrides_default_host(self):
+        from brain.briefing_jobs import create_or_reuse_job
+        from brain.models import Setting
+        Setting.set('manual_briefing_tts_host', 'jetson')
+        job, reused = create_or_reuse_job(15, refresh=True, kind="daily")
+        self.assertFalse(reused)
+        self.assertEqual(job.tts_prefer_host, "jetson")

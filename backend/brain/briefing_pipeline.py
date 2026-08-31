@@ -38,6 +38,14 @@ from brain.tts import (
     open_briefing_tts_session,
 )
 BRIEFING_TTS_PREFER_HOST = os.environ.get("AKS_BRIEFING_TTS_PREFER_HOST", "auto").strip().lower() or "auto"
+
+
+def resolve_tts_prefer_host(job) -> str:
+    """Per-job routing wins (manual switch / nightly pin); otherwise env default."""
+    stored = (getattr(job, "tts_prefer_host", "") or "").strip().lower()
+    if stored:
+        return stored
+    return getattr(settings, "BRIEFING_TTS_PREFER_HOST", "auto")
 from brain.voice import compose_daily_script
 from ingest.content_worker import content_status_for_run
 from ingest.pipeline import run_ingest
@@ -523,7 +531,7 @@ def execute_briefing_job(job_id, worker_id: str) -> BriefingJob:
         session = open_briefing_tts_session(
             DAILY_MODEL,
             CHUNK_TIMEOUT_SECONDS,
-            prefer_host=BRIEFING_TTS_PREFER_HOST,
+            prefer_host=resolve_tts_prefer_host(BriefingJob.objects.get(pk=job_id)),
         )
         try:
             for chunk in chunks:

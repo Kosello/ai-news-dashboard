@@ -36,6 +36,7 @@ export const useStore = create((set, get) => ({
     youtube_search_enabled: true,
     youtube_search_max_queries: 6,
     youtube_search_results_per_query: 5,
+    manual_briefing_tts_host: 'pc',
   },
   settingsOpen: false,
   settingsSaving: false,

@@ -104,8 +104,12 @@ def story_logs(request, pk):
 
 def _settings_payload():
     """Serializable source and scoring settings for the options panel."""
+    manual_host = Setting.get('manual_briefing_tts_host', 'pc').strip().lower()
+    if manual_host not in ('pc', 'jetson', 'auto'):
+        manual_host = 'pc'
     return {
         'moderation_mode': 'worker' if Setting.get('moderation_mode', 'worker') == 'hermes' else Setting.get('moderation_mode', 'worker'),
+        'manual_briefing_tts_host': manual_host,
         'youtube_enabled': Setting.get('youtube_enabled', 'true') == 'true',
         'youtube_search_enabled': Setting.get('youtube_search_enabled', 'true') == 'true',
         'youtube_search_max_queries': _read_bounded_setting('youtube_search_max_queries', 6, 1, 12),
@@ -221,6 +225,11 @@ def settings_view(request):
         if mode not in dict(Setting.ModerationMode.choices):
             return Response({'detail': f'Invalid moderation_mode: {mode}'}, status=400)
         Setting.set('moderation_mode', mode)
+    if 'manual_briefing_tts_host' in data:
+        host = str(data['manual_briefing_tts_host']).strip().lower()
+        if host not in ('pc', 'jetson', 'auto'):
+            return Response({'detail': 'manual_briefing_tts_host must be one of: pc, jetson, auto'}, status=400)
+        Setting.set('manual_briefing_tts_host', host)
     if 'youtube_enabled' in data:
         Setting.set('youtube_enabled', 'true' if data['youtube_enabled'] else 'false')
     if 'youtube_search_enabled' in data:

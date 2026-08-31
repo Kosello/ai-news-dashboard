@@ -144,3 +144,6 @@ MODERATION_PROVIDER_KEY_FILE = os.environ.get('MODERATION_PROVIDER_KEY_FILE', ''
 
 # Durable daily briefing worker is explicitly enabled only by development Compose.
 BRIEFING_JOBS_ENABLED = os.environ.get('BRIEFING_JOBS_ENABLED', '0').lower() in {'1', 'true', 'yes', 'on'}
+
+BRIEFING_TTS_PREFER_HOST = os.environ.get('AKS_BRIEFING_TTS_PREFER_HOST', 'auto').strip().lower() or 'auto'
+BRIEFING_TTS_DEFAULT_MANUAL_HOST = os.environ.get('AKS_BRIEFING_TTS_MANUAL_HOST', 'pc').strip().lower() or 'pc'

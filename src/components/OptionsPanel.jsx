@@ -11,6 +11,14 @@ export function OptionsPanel() {
   const toggleYoutubeSearch = () => updateSettings({ youtube_search_enabled: !settings.youtube_search_enabled })
   const saveBlacklist = () => updateSettings({ source_blacklist: blacklistInput })
 
+  const manualHost = (settings.manual_briefing_tts_host || 'pc').toLowerCase()
+  const setManualHost = (host) => updateSettings({ manual_briefing_tts_host: host })
+  const hostOptions = [
+    { value: 'pc', label: 'PC', hint: 'RTX 3090 (Ella 1.7B) — fastest' },
+    { value: 'jetson', label: 'Jetson', hint: 'Quiet 3–6am window' },
+    { value: 'auto', label: 'Auto', hint: 'Let the pipeline decide' },
+  ]
+
   return (
     <div className="options-overlay" onClick={closeSettings}>
       <aside className="options-panel" onClick={(event) => event.stopPropagation()}>
@@ -31,6 +39,33 @@ export function OptionsPanel() {
               <small>Every new signal is held in a queue. The model worker reviews it, approves or rejects, and only approved signals reach the feed. The brain never auto-publishes.</small>
             </div>
             <span className="option-badge">ON</span>
+          </div>
+        </section>
+
+        <section className="options-section">
+          <div className="options-section-head">
+            <span>BRIEFING AUDIO</span>
+            <small>Where manual briefings are generated</small>
+          </div>
+
+          <div className="option-row">
+            <div className="option-copy">
+              <strong>Manual briefing voice host</strong>
+              <small>Manual briefings use this host. Nightly 3am briefings always use the Jetson window.</small>
+            </div>
+            <div className="host-options">
+              {hostOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  title={opt.hint}
+                  className={`host-option ${manualHost === opt.value ? 'on' : ''}`}
+                  onClick={() => setManualHost(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </section>
 

@@ -438,6 +438,7 @@ class BriefingJob(models.Model):
 
     class Kind(models.TextChoices):
         DAILY = 'daily', 'Daily'
+        NIGHTLY = 'nightly', 'Nightly (scheduled)'
 
     class RequestedMinutes(models.IntegerChoices):
         TWO = 2, '2 minutes'
@@ -496,6 +497,7 @@ class BriefingJob(models.Model):
     selected_story_ids = models.JSONField(default=list, blank=True)
     script = models.TextField(blank=True, default='')
     route = models.CharField(max_length=32, blank=True, default='')
+    tts_prefer_host = models.CharField(max_length=16, blank=True, default='')
     voice_profile = models.CharField(max_length=64, blank=True, default='')
     pc_was_online = models.BooleanField(null=True, blank=True)
     pc_woken_by_job = models.BooleanField(default=False)

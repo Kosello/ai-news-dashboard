@@ -16,10 +16,12 @@ from datetime import timedelta
 from typing import Any, Iterable
 
 from django.db import IntegrityError, transaction
+from django.conf import settings as django_settings
 from django.db.models import F, Q
 from django.utils import timezone
 
 from brain.models import BriefingJob, BriefingJobEvent, BriefingWorkerLease
+from brain.models import Setting
 
 ACTIVE_STATUSES = (
     BriefingJob.Status.QUEUED,
@@ -220,13 +222,20 @@ def transition_job(
         return job
 
 
-def create_or_reuse_job(minutes: int, refresh: bool = True) -> tuple[BriefingJob, bool]:
+def create_or_reuse_job(minutes: int, refresh: bool = True, kind: str = BriefingJob.Kind.DAILY) -> tuple[BriefingJob, bool]:
     """Create a queued job, or return the equivalent active one idempotently."""
     minutes = int(minutes)
     valid_minutes = {choice.value for choice in BriefingJob.RequestedMinutes}
     if minutes not in valid_minutes:
         raise ValueError("minutes must be one of 2, 5, 15 or 30")
-    key = briefing_idempotency_key(minutes, refresh)
+    key = briefing_idempotency_key(minutes, refresh, kind=kind)
+    if kind == BriefingJob.Kind.DAILY:
+        prefer_host = Setting.get("manual_briefing_tts_host", "").strip().lower()
+        if not prefer_host:
+            prefer_host = str(getattr(django_settings, "BRIEFING_TTS_DEFAULT_MANUAL_HOST", "pc")).strip().lower() or "pc"
+    else:
+        prefer_host = str(getattr(django_settings, "BRIEFING_TTS_PREFER_HOST", "auto")).strip().lower() or "auto"
+
     with transaction.atomic():
         existing = (
             BriefingJob.objects.select_for_update()
@@ -242,6 +251,8 @@ def create_or_reuse_job(minutes: int, refresh: bool = True) -> tuple[BriefingJob
                     requested_minutes=minutes,
                     refresh=bool(refresh),
                     idempotency_key=key,
+                    kind=kind,
+                    tts_prefer_host=prefer_host,
                     status=BriefingJob.Status.QUEUED,
                     stage=BriefingJob.Stage.QUEUED,
                     content_deadline_at=timezone.now() + CONTENT_WAIT_TIMEOUT,
