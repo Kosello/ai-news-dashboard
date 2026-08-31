@@ -104,3 +104,29 @@ class CurationSettingsAPITests(TestCase):
         self.assertEqual(first.route_plan['primary']['key'], 'hermes-codex-luna')
         self.assertEqual(second.route_plan['primary']['key'], 'openrouter-luna')
         self.assertEqual(second.route_plan['fallbacks'], [])
+
+
+
+class ManualBriefingTtsHostSettingTests(TestCase):
+    def setUp(self):
+        from brain.models import Setting
+        Setting.objects.all().delete()
+
+    def test_settings_payload_includes_manual_host_default_pc(self):
+        client = APIClient()
+        resp = client.get('/api/settings/')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json().get('manual_briefing_tts_host'), 'pc')
+
+    def test_post_valid_host_persists(self):
+        from brain.models import Setting
+        client = APIClient()
+        resp = client.post('/api/settings/', {'manual_briefing_tts_host': 'jetson'}, format='json')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(Setting.get('manual_briefing_tts_host'), 'jetson')
+        self.assertEqual(resp.json().get('manual_briefing_tts_host'), 'jetson')
+
+    def test_post_invalid_host_rejected(self):
+        client = APIClient()
+        resp = client.post('/api/settings/', {'manual_briefing_tts_host': 'phone'}, format='json')
+        self.assertEqual(resp.status_code, 400)
