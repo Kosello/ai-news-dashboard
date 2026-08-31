@@ -904,3 +904,40 @@ The development-only work is complete when:
 - A controlled new development run reaches usable Stories and briefing resume.
 - Historical backlog and run `640` remain untouched unless separately approved.
 - Production remains unchanged and healthy.
+---
+
+## Session record 2026-08-31 (direction review + auto-retry fix + 15-min PC test)
+
+**Committed:** `2c0b4b7` Park retryable briefing failures for automatic retry
+- Root cause of repeated stalled briefings today: `_fail_job` persisted FAILED+retryable
+  but never scheduled a retry; `claim_next_job` only claims QUEUED/RETRYING -> every
+  transient SQLite lock was a dead end needing manual requeue (ed55d28b failed 3x this way).
+- Fix: `park_retryable_failure(job_id)` in briefing_jobs.py - after the factual failure
+  trail is persisted, parks the job RETRYING with backoff next_attempt_at (30/120/600s),
+  capped at BRIEFING_MAX_ATTEMPTS=5; called from `_fail_job` in briefing_pipeline.py.
+- TDD: RED (ImportError) -> GREEN 29/29 tests across brain queue/worker/job-errors suites.
+- Deployed + verified in briefing-worker container (`code live: park_retryable_failure 5`).
+
+**15-min manual briefing E2E on PC (Ella 1.7B): PASSED**
+- Job ed55d28b: 24/24 chunks, route=pc, woken=False (PC already up), completed 16:38:58Z,
+  audio published to archive (VoiceSummary daily #20, ~15 min). Runtime ~35 min for the
+  full walk (incl. 2 lock-failures + requeues before the fix; last attempt alone ~34.5 min:
+  claimed 16:04 -> published 16:38).
+- Timing note: 24 chunks x ~65s/chunk on PC ≈ 26 min pure TTS for 15 min of audio (RTF≈0.69
+  per 24s chunk incl. request overhead).
+
+**Direction review verdict:** pipeline architecture is correct and now behaves as designed
+under failure (durable claim/batch/decision/publication, visible failures, auto-retry).
+Remaining debt, priority order:
+1. Moderation worker needs the same retryable DATABASE_LOCKED treatment (crashed 2x today).
+2. Zombie/husk containers under IO load: add restart policy + a `docker top`-based liveness
+   probe to self-heal; rm -f grinds ~5 min under btrfs contention.
+3. Manual-vs-cron routing switch (user decision: manual briefings ALWAYS render on PC;
+  nightly cron stays Jetson). Implement as Setting + per-job tts_prefer_host, replacing the
+  temporary env flip (reverted; compose back to committed jetson routing).
+4. Pirate-hourly backup IO storm vs SQLite: flagged, user's job, untouched.
+
+**State at close:** RAG manager restored on Jetson (port 8110, pid 77466, exact saved cmd);
+nightly cron intact (03:10 `schedule_daily_briefing --minutes 15`, jetson routing); dev stack
+workers all fresh; gates: run-858 consumed, run-861/862/863 chains authorized for this
+briefing chain only - default remains execution_enabled=False for new dispatches.
