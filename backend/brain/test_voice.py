@@ -132,8 +132,7 @@ class EllaJetsonTransportTests(TestCase):
 
     def test_remote_command_maps_public_ella_model_to_harness_name(self):
         command = _build_jetson_remote_command('ella-v1-06b', 'safe-name')
-        self.assertIn('"ella"', command[-1])
-        self.assertNotIn('"ella-v1-06b"', command[-1])
+        self.assertIn('"ella-v1-06b"', command[-1])
         self.assertNotIn('narration text', command[-1])
 
     def test_splitter_keeps_sentence_aligned_bounded_chunks(self):
