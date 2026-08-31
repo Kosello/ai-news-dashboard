@@ -522,7 +522,7 @@ def _generate_profile_with_routing(
     seed: int | None = None,
 ) -> dict[str, object]:
     """One-shot profile routing; durable jobs reuse a session across chunks."""
-    with TTSRoutingSession(model, timeout) as session:
+    with TTSRoutingSession(model, timeout, prefer_host='pc') as session:
         return session.generate(text, output, timeout=timeout, seed=seed)
 
 
@@ -574,8 +574,12 @@ class TTSRoutingSession:
         self.route = ""
         # prefer_host="jetson" keeps the PC asleep: generation goes Jetson-first
         # and only falls back to a WOL-backed PC if the Jetson cannot serve.
+        # prefer_host="pc" is the inverse: story/one-shot audio leads with the
+        # PC and wakes it when it is asleep; the session owns the shutdown.
         self._preferred_route: str | None = None
-        if prefer_host != "jetson":
+        if prefer_host == "pc":
+            self._preferred_route = "pc"
+        elif prefer_host != "jetson":
             self._preferred_route = "pc" if self.pc_was_online else None
         self._closed = False
 
@@ -625,11 +629,19 @@ class TTSRoutingSession:
                 route = 'wol_pc' if self.pc_woken_by_job else 'pc'
                 return self._decorate(self._generate_pc(text, output, timeout, seed), route)
             except (OSError, subprocess.TimeoutExpired, TTSUnavailableError, ValueError, wave.Error):
-                # A PC that was already on may still fall back to Jetson.  A
-                # WOL-backed PC has already used the fallback and must surface
+                # A WOL-backed PC has already used the fallback and must surface
                 # its PC error rather than repeatedly power-cycle it.
                 if self.pc_woken_by_job:
                     raise
+                if not self.pc_was_online and PI_CONTROL_TOKEN:
+                    # Story-audio lead: the PC was asleep; wake it and retry
+                    # there once before falling back to the Jetson.
+                    wake_pc()
+                    self.pc_woken_by_job = True
+                    if not _wait_for_pc():
+                        raise TTSUnavailableError('PC did not become reachable after Wake-on-LAN')
+                    self._preferred_route = 'wol_pc'
+                    return self._decorate(self._generate_pc(text, output, timeout, seed), 'wol_pc')
                 self._preferred_route = None
 
         try:

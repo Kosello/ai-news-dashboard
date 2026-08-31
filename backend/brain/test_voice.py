@@ -1,4 +1,5 @@
 from datetime import timedelta
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import wave
@@ -123,6 +124,56 @@ class DailyPromptTests(TestCase):
         selected = _top_stories(limit=4)
         self.assertNotIn(previous.pk, {story.pk for story in selected})
         self.assertTrue({story.pk for story in fresh}.issubset({story.pk for story in selected}))
+
+
+class PCPreferenceTests(TestCase):
+    @patch('brain.tts.PI_CONTROL_TOKEN', 'configured')
+    @patch('brain.tts.wake_pc')
+    @patch('brain.tts._wait_for_pc', return_value=True)
+    def test_prefer_pc_wakes_pc_when_offline(self, wait, wake):
+        from brain import tts as tts_mod
+        with tempfile.TemporaryDirectory() as directory:
+            session = tts_mod.TTSRoutingSession(
+                tts_mod.JETSON_FALLBACK_MODEL,
+                prefer_host='pc',
+            )
+            session.pc_was_online = False
+            def pc_fail(*args, **kwargs):
+                if getattr(session, '_pc_attempts', 0):
+                    return {'duration_seconds': 1.0, 'bytes': 4}
+                session._pc_attempts = 1
+                raise tts_mod.TTSUnavailableError('PC unreachable')
+            session._generate_pc = pc_fail
+            def jetson_fail(*args, **kwargs):
+                raise AssertionError('jetson must not serve when PC wakes successfully')
+            session._generate_jetson = jetson_fail
+            result = session.generate('hello', Path(directory) / 'out.wav')
+            self.assertEqual(result['route'], 'wol_pc')
+            self.assertTrue(session.pc_woken_by_job)
+            wake.assert_called_once_with()
+
+    def test_story_speech_requests_prefer_pc(self):
+        from brain import tts as tts_mod
+        captured = {}
+        class FakeSession:
+            def __init__(self, model, timeout, prefer_host='auto'):
+                captured['prefer_host'] = prefer_host
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def generate(self, text, output, timeout=None, seed=None):
+                return {'duration_seconds': 1.0, 'bytes': 4, 'route': 'pc'}
+        original = tts_mod.TTSRoutingSession
+        tts_mod.TTSRoutingSession = FakeSession
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                tts_mod._generate_profile_with_routing(
+                    'hello', Path(directory) / 'out.wav', 'ella-v1-17b', 60,
+                )
+        finally:
+            tts_mod.TTSRoutingSession = original
+        self.assertEqual(captured['prefer_host'], 'pc')
 
 
 class RoutingPreferenceTests(TestCase):
