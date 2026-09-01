@@ -28,7 +28,6 @@ from brain.briefing_jobs import (
     require_active_job,
     transition_job,
     _retry_sqlite_locks,
-    _retry_sqlite_locks,
     _with_sqlite_lock_retry,
 )
 from brain.job_errors import classify_job_error, diagnose_job_error, sanitize_error_details
