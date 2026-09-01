@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { AudioPlayerContext } from './AudioPlayerContext.js'
 import {
   archiveAudioTracks,
@@ -184,32 +185,35 @@ export function AudioPlayerProvider({ children }) {
   return (
     <AudioPlayerContext.Provider value={value}>
       {children}
-      <PersistentAudioPlayer
-        audioRef={audioRef}
-        track={track}
-        archive={archive}
-        archiveOpen={archiveOpen}
-        isPlaying={isPlaying}
-        currentTime={currentTime}
-        duration={duration}
-        autoplayBlocked={autoplayBlocked}
-        error={error}
-        generatingKey={generatingKey}
-        generationError={generationError}
-        onToggle={togglePlay}
-        onSeek={seek}
-        onClose={close}
-        onToggleArchive={() => setArchiveOpen((open) => !open)}
-        onSelectArchive={selectArchive}
-        onGenerate={requestGenerate}
-        onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime || 0)}
-        onLoadedMetadata={(event) => setDuration(event.currentTarget.duration || track?.durationSeconds || 0)}
-        onDurationChange={(event) => setDuration(event.currentTarget.duration || track?.durationSeconds || 0)}
-        onPlay={() => { setIsPlaying(true); setAutoplayBlocked(false) }}
-        onPause={() => setIsPlaying(false)}
-        onEnded={() => { setIsPlaying(false); setCurrentTime(duration || track?.durationSeconds || 0) }}
-        onError={() => { if (trackRef.current) { setIsPlaying(false); setError('Audio could not be loaded.') } }}
-      />
+      {typeof document === 'undefined' ? null : createPortal(
+        <PersistentAudioPlayer
+          audioRef={audioRef}
+          track={track}
+          archive={archive}
+          archiveOpen={archiveOpen}
+          isPlaying={isPlaying}
+          currentTime={currentTime}
+          duration={duration}
+          autoplayBlocked={autoplayBlocked}
+          error={error}
+          generatingKey={generatingKey}
+          generationError={generationError}
+          onToggle={togglePlay}
+          onSeek={seek}
+          onClose={close}
+          onToggleArchive={() => setArchiveOpen((open) => !open)}
+          onSelectArchive={selectArchive}
+          onGenerate={requestGenerate}
+          onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime || 0)}
+          onLoadedMetadata={(event) => setDuration(event.currentTarget.duration || track?.durationSeconds || 0)}
+          onDurationChange={(event) => setDuration(event.currentTarget.duration || track?.durationSeconds || 0)}
+          onPlay={() => { setIsPlaying(true); setAutoplayBlocked(false) }}
+          onPause={() => setIsPlaying(false)}
+          onEnded={() => { setIsPlaying(false); setCurrentTime(duration || track?.durationSeconds || 0) }}
+          onError={() => { if (trackRef.current) { setIsPlaying(false); setError('Audio could not be loaded.') } }}
+        />,
+        document.body,
+      )}
     </AudioPlayerContext.Provider>
   )
 }
