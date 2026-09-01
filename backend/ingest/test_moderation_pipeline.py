@@ -1,7 +1,7 @@
 from datetime import timedelta
 from unittest.mock import patch
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from brain.models import IngestRun, ModerationDispatch, Setting, Signal, SignalPublicationJob, Story
@@ -106,6 +106,32 @@ class IngestDispatchTests(TestCase):
         self.assertEqual(signal.moderation, Signal.Moderation.PENDING)
         self.assertEqual(run.signals_new, 1)
         self.assertEqual(ModerationDispatch.objects.get(ingest_run=run).status, ModerationDispatch.Status.QUEUED)
+
+    @override_settings(MODERATION_WRITES_ENABLED=True)
+    @patch("ingest.pipeline.fetch_all")
+    def test_live_gate_enables_only_new_dispatches(self, fetch_all):
+        old_run = IngestRun.objects.create()
+        old_dispatch = ModerationDispatch.objects.create(ingest_run=old_run)
+        fetch_all.return_value = ([
+            {
+                "source": "rss",
+                "url": "https://example.com/live-gate-item",
+                "title": "Live gate item",
+                "text": "A source excerpt.",
+                "author": "author",
+                "published_at": timezone.now(),
+            }
+        ], [])
+        Setting.set("moderation_mode", "hermes")
+
+        run_ingest()
+
+        new_dispatch = ModerationDispatch.objects.get(
+            ingest_run__signals__url="https://example.com/live-gate-item"
+        )
+        old_dispatch.refresh_from_db()
+        self.assertTrue(new_dispatch.execution_enabled)
+        self.assertFalse(old_dispatch.execution_enabled)
 
 class FailClosedInsertionTests(TestCase):
     """Task 1 RED: initial INSERT must be fail-closed; stored 'hermes' reads as worker.

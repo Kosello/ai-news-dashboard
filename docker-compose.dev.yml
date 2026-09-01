@@ -25,7 +25,8 @@ services:
       BRAIN_MAX_TOKENS: "1200"
       BRAIN_RETRIES: "1"
       BRIEFING_JOBS_ENABLED: "1"
-      MODERATION_WRITES_ENABLED: "${MODERATION_WRITES_ENABLED:-0}"
+      # Dev policy: enable new dispatches; existing rows are never rewritten.
+      MODERATION_WRITES_ENABLED: "1"
       AKS_DAILY_TTS_MODEL: "ella-v1-17b"
       AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
       AKS_JETSON_TTS_KNOWN_HOSTS: "/root/.ssh/known_hosts"
@@ -86,7 +87,8 @@ services:
       BRAIN_MAX_TOKENS: "1200"
       BRAIN_RETRIES: "1"
       BRIEFING_JOBS_ENABLED: "1"
-      MODERATION_WRITES_ENABLED: "${MODERATION_WRITES_ENABLED:-0}"
+      # Dev policy: enable new dispatches; existing rows are never rewritten.
+      MODERATION_WRITES_ENABLED: "1"
       AKS_DAILY_TTS_MODEL: "ella-v1-17b"
       AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
       AKS_JETSON_TTS_KNOWN_HOSTS: "/root/.ssh/known_hosts"
@@ -251,7 +253,8 @@ services:
       MODERATION_SERVICE_TOKEN_FILE: /run/secrets/moderation-service-token
       MODERATION_WORKER_ENABLED: "1"
       MODERATION_WORKER_HEARTBEAT: /data/moderation-worker-heartbeat
-      MODERATION_WRITES_ENABLED: "${MODERATION_WRITES_ENABLED:-0}"
+      # Dev policy: enable new dispatches; existing rows are never rewritten.
+      MODERATION_WRITES_ENABLED: "1"
     volumes:
       - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
       - /mnt/user/appdata/ai-news-dashboard-dev/data:/data
