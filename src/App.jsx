@@ -207,6 +207,11 @@ export default function App() {
     playOrToggle(storyAudioTrack(story, latestBrief))
   }
 
+  const regenerateStoryAudio = async (story) => {
+    if (voiceGenerating) return
+    await generateVoice('story', story.id)
+  }
+
   const renderView = () => {
     if (activeView === 'explore') {
       return <ExploreView stories={stories} onOpenStory={openStory} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onSave={toggleSaved} savedIds={savedIds} />
@@ -255,7 +260,7 @@ export default function App() {
     <AppShell activeView={activeView} onNavigate={navigate} queueCount={queueCount}>
       {renderView()}
       {feedbackNotice && <div className="feedback-notice" role="status"><span>✓</span>{feedbackNotice}<button type="button" onClick={() => setFeedbackNotice('')}>Dismiss</button></div>}
-      {activeStory && <StoryReader story={activeStory} originView={readerOrigin} isSaved={savedIds.has(String(activeStory.id))} onClose={closeStory} onSave={toggleSaved} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onOpenStory={openStory} voice={voice} voiceGenerating={voiceGenerating} onPlayAudio={playStoryAudio} audioTrackId={currentTrack?.id} audioPlaying={audioPlaying} />}
+      {activeStory && <StoryReader story={activeStory} originView={readerOrigin} isSaved={savedIds.has(String(activeStory.id))} onClose={closeStory} onSave={toggleSaved} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onOpenStory={openStory} voice={voice} voiceGenerating={voiceGenerating} onPlayAudio={playStoryAudio} onRegenerateAudio={regenerateStoryAudio} audioTrackId={currentTrack?.id} audioPlaying={audioPlaying} />}
       {whyStory && <WhyThisSheet story={whyStory} onClose={() => setWhyStory(null)} />}
       {feedbackStory && <FeedbackMenu story={feedbackStory} onSelect={selectFeedback} onClose={() => setFeedbackStory(null)} />}
     </AppShell>

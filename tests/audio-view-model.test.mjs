@@ -2,10 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   archiveAudioTracks,
+  archiveHasStoryAudio,
   audioSummaryTrack,
   dailyAudioTrack,
   formatAudioTime,
   storyAudioTrack,
+  storyAudioState,
 } from '../src/viewModels/audio.js'
 
 test('formatAudioTime produces stable player timestamps', () => {
@@ -46,6 +48,29 @@ test('storyAudioTrack keeps generated-summary identity across archive versions',
     model: '',
     storyId: 7,
   })
+})
+
+test('storyAudioState exposes play and regenerate after audio exists', () => {
+  assert.deepEqual(storyAudioState({ id: 9, audio_url: '/story.wav' }), {
+    ready: true,
+    primaryLabel: 'Play summary',
+    secondaryLabel: 'Regenerate audio',
+  })
+  assert.deepEqual(storyAudioState({ id: 9 }), {
+    ready: false,
+    primaryLabel: 'Generate audio',
+    secondaryLabel: null,
+  })
+})
+
+test('archiveHasStoryAudio identifies a playable summary for the current story', () => {
+  const archive = [
+    { id: 1, kind: 'story', story_id: 7, audio_url: '/story.wav' },
+    { id: 2, kind: 'story', story_id: 8 },
+  ]
+  assert.equal(archiveHasStoryAudio(archive, 7), true)
+  assert.equal(archiveHasStoryAudio(archive, 8), false)
+  assert.equal(archiveHasStoryAudio(archive, 9), false)
 })
 
 test('audioSummaryTrack normalizes archive rows and skips rows without audio', () => {

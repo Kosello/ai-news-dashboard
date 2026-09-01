@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { categoryLabel, readingTime, signalLabel } from '../../viewModels/story'
+import { storyAudioState } from '../../viewModels/audio'
 import { EvidenceLedger } from '../evidence/EvidenceLedger'
 
 function researchPoints(research) {
@@ -28,6 +29,7 @@ export function StoryReader({
   voice,
   voiceGenerating,
   onPlayAudio,
+  onRegenerateAudio,
   audioTrackId,
   audioPlaying,
 }) {
@@ -37,6 +39,7 @@ export function StoryReader({
   const storyVoice = voice?.stories?.[String(story.id)] || voice?.stories?.[story.id]
   const storyTrackId = storyVoice ? `story-${story.id}-${storyVoice.id}` : null
   const isCurrentAudio = audioTrackId === storyTrackId
+  const audioState = storyAudioState(storyVoice)
 
   useEffect(() => {
     const onKeyDown = (event) => {
@@ -61,7 +64,17 @@ export function StoryReader({
             <div className="reader-meta"><span>{categoryLabel(story.category)}</span><span>·</span><span>{story.timeAgo || 'recently'}</span><span>·</span><span>{readingTime(story.summary)}</span></div>
             <h2 id="reader-title" className="reader-title">{story.title}</h2>
             <div className="reader-labels"><span className={`signal-pill signal-pill--${signal.tone}`}><span className="signal-pill__dot" />{signal.label}</span><span>{story.sources?.length || 0} sources</span>{story.matched?.length > 0 && <span>Matches your interests</span>}</div>
-            <div className="reader-actions"><button type="button" className="primary-button" onClick={() => onPlayAudio(story)} disabled={voiceGenerating}>{voiceGenerating ? 'Preparing audio…' : isCurrentAudio && audioPlaying ? 'Pause summary' : storyVoice?.audio_url ? 'Play summary' : 'Generate audio'}</button><button type="button" className="secondary-button" onClick={() => onSave(story)}>{isSaved ? 'Saved' : 'Save for later'}</button></div>
+            <div className="reader-actions">
+              {audioState.ready ? (
+                <>
+                  <button type="button" className="primary-button" onClick={() => onPlayAudio(story)} disabled={voiceGenerating}>{voiceGenerating ? 'Preparing audio…' : isCurrentAudio && audioPlaying ? 'Pause summary' : audioState.primaryLabel}</button>
+                  <button type="button" className="secondary-button" onClick={() => onRegenerateAudio(story)} disabled={voiceGenerating}>{voiceGenerating ? 'Regenerating…' : audioState.secondaryLabel}</button>
+                </>
+              ) : (
+                <button type="button" className="primary-button" onClick={() => onPlayAudio(story)} disabled={voiceGenerating}>{voiceGenerating ? 'Preparing audio…' : audioState.primaryLabel}</button>
+              )}
+              <button type="button" className="secondary-button" onClick={() => onSave(story)}>{isSaved ? 'Saved' : 'Save for later'}</button>
+            </div>
             {storyVoice?.audio_url && <div className="audio-card"><div><span className="eyebrow">Persistent audio</span><strong>{isCurrentAudio && audioPlaying ? 'Playing above the navigation' : 'Ready to play from any page'}</strong></div></div>}
 
             <section className="reader-section reader-section--brief">

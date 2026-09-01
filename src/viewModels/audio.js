@@ -51,3 +51,21 @@ export function storyAudioTrack(story, summary) {
     title: summary.title || story.title || 'Story summary',
   })
 }
+
+export function storyAudioState(summary) {
+  const ready = Boolean(summary?.audio_url)
+  return {
+    ready,
+    primaryLabel: ready ? 'Play summary' : 'Generate audio',
+    secondaryLabel: ready ? 'Regenerate audio' : null,
+  }
+}
+
+export function archiveHasStoryAudio(archive = [], storyId) {
+  if (storyId == null) return false
+  return archive.some((summary) => (
+    summary?.kind === 'story'
+    && String(summary.story_id ?? summary.story_ids?.[0]) === String(storyId)
+    && Boolean(summary.audio_url)
+  ))
+}

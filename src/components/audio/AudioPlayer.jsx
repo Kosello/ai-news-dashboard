@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from 'react'
 import { AudioPlayerContext } from './AudioPlayerContext.js'
 import {
   archiveAudioTracks,
+  archiveHasStoryAudio,
   audioSummaryTrack,
   formatAudioDate,
   formatAudioTime,
@@ -311,6 +312,7 @@ function PersistentAudioPlayer({
 
 function AudioArchiveMenu({ archive, archiveTracks, currentTrack, generatingKey, generationError, onSelect, onGenerate, onClose }) {
   const storyId = currentTrack?.kind === 'story' ? currentTrack.storyId : null
+  const storyAudioReady = archiveHasStoryAudio(archive, storyId)
   const busy = Boolean(generatingKey)
 
   return (
@@ -327,7 +329,7 @@ function AudioArchiveMenu({ archive, archiveTracks, currentTrack, generatingKey,
         </button>
         {storyId != null && <button type="button" role="menuitem" className="audio-archive__generate-button" onClick={() => onGenerate('story', storyId)} disabled={busy}>
           <span className="audio-archive__generate-icon" aria-hidden="true">＋</span>
-          <span><strong>Generate new audio</strong><small>This story again</small></span>
+          <span><strong>{storyAudioReady ? 'Regenerate audio' : 'Generate new audio'}</strong><small>{storyAudioReady ? 'Replace this story’s audio' : 'This story again'}</small></span>
           <span aria-hidden="true">{generatingKey === `story-${storyId}` ? '…' : '↗'}</span>
         </button>}
       </div>
