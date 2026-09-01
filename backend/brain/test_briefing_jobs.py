@@ -1,6 +1,8 @@
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.db.utils import OperationalError
+
 from django.contrib import admin
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
@@ -16,6 +18,7 @@ from brain.briefing_jobs import (
     park_retryable_failure,
     recover_stale_jobs,
     transition_job,
+    _with_sqlite_lock_retry,
 )
 from brain.models import BriefingChunk, BriefingJob, BriefingJobEvent, VoiceSummary
 
@@ -101,6 +104,36 @@ class BriefingJobModelTests(TestCase):
         self.assertTrue(admin.site.is_registered(BriefingJob))
         self.assertTrue(admin.site.is_registered(BriefingJobEvent))
         self.assertTrue(admin.site.is_registered(BriefingChunk))
+
+
+class SQLiteLockRetryTests(TestCase):
+    def test_locked_write_retries_with_bounded_backoff(self):
+        calls = []
+
+        def operation():
+            calls.append(len(calls) + 1)
+            if len(calls) < 3:
+                raise OperationalError('database is locked')
+            return 'written'
+
+        with patch('brain.briefing_jobs.time.sleep') as sleep:
+            result = _with_sqlite_lock_retry(operation, label='test_write')
+
+        self.assertEqual(result, 'written')
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(sleep.call_count, 2)
+        self.assertTrue(all(call.args[0] > 0 for call in sleep.call_args_list))
+
+    def test_non_lock_operational_errors_are_not_retried(self):
+        operation = patch(
+            'brain.briefing_jobs.time.sleep'
+        )
+        with operation as sleep, self.assertRaisesRegex(OperationalError, 'disk I/O'):
+            _with_sqlite_lock_retry(
+                lambda: (_ for _ in ()).throw(OperationalError('disk I/O error')),
+                label='test_write',
+            )
+        sleep.assert_not_called()
 
 
 class BriefingQueueTests(TestCase):

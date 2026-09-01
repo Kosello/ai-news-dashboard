@@ -9,13 +9,16 @@ cannot reclaim live work.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import socket
+import time
 import uuid
+from functools import wraps
 from datetime import timedelta
 from typing import Any, Iterable
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, transaction
 from django.conf import settings as django_settings
 from django.db.models import F, Q
 from django.utils import timezone
@@ -37,6 +40,45 @@ WAIT_RETRY_DELAY = timedelta(seconds=15)
 BRIEFING_RETRY_DELAYS = (30, 120, 600)
 BRIEFING_MAX_ATTEMPTS = 5
 WAIT_MAX_RETRY_DELAY = timedelta(minutes=2)
+SQLITE_LOCK_RETRY_DELAYS = (0.1, 0.25, 0.5, 1.0, 2.0)
+logger = logging.getLogger(__name__)
+
+
+def _is_sqlite_lock_error(exc: Exception) -> bool:
+    """Recognize transient SQLite contention without retrying other I/O errors."""
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message or "unable to open database file" in message
+
+
+def _with_sqlite_lock_retry(operation, *, label: str):
+    """Retry one short database operation after a rolled-back lock failure."""
+    for attempt in range(len(SQLITE_LOCK_RETRY_DELAYS) + 1):
+        try:
+            return operation()
+        except OperationalError as exc:
+            if not _is_sqlite_lock_error(exc) or attempt >= len(SQLITE_LOCK_RETRY_DELAYS):
+                raise
+            delay = SQLITE_LOCK_RETRY_DELAYS[attempt]
+            logger.warning(
+                "SQLite lock during %s; retrying %s/%s after %.2fs",
+                label,
+                attempt + 1,
+                len(SQLITE_LOCK_RETRY_DELAYS),
+                delay,
+            )
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _retry_sqlite_locks(function):
+    """Decorate a short transaction so lock errors do not escape on first hit."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        return _with_sqlite_lock_retry(
+            lambda: function(*args, **kwargs),
+            label=function.__name__,
+        )
+    return wrapped
 
 
 class BriefingJobCancelled(RuntimeError):
@@ -78,6 +120,7 @@ def _append_job_event_locked(
     )
 
 
+@_retry_sqlite_locks
 def append_job_event(
     job: BriefingJob,
     event_type: str,
@@ -98,6 +141,7 @@ def _ensure_lease_row() -> None:
         BriefingWorkerLease.objects.get(name=LEASE_NAME)
 
 
+@_retry_sqlite_locks
 def acquire_worker_lease(
     worker_id: str,
     lease_duration: timedelta = LEASE_DURATION,
@@ -114,6 +158,7 @@ def acquire_worker_lease(
     return changed == 1
 
 
+@_retry_sqlite_locks
 def renew_worker_lease(
     worker_id: str,
     lease_duration: timedelta = LEASE_DURATION,
@@ -128,6 +173,7 @@ def renew_worker_lease(
     return changed == 1
 
 
+@_retry_sqlite_locks
 def release_worker_lease(worker_id: str) -> None:
     """Release a lease only when the caller still owns it."""
     now = timezone.now()
@@ -145,6 +191,7 @@ def active_worker_lease_exists() -> bool:
     ).exists()
 
 
+@_retry_sqlite_locks
 def require_active_job(job_id, worker_id: str) -> BriefingJob:
     """Renew ownership and return a job only while it remains worker-owned."""
     if not renew_worker_lease(worker_id):
@@ -163,6 +210,7 @@ def require_active_job(job_id, worker_id: str) -> BriefingJob:
     raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
 
 
+@_retry_sqlite_locks
 def transition_job(
     job_id,
     *,
@@ -222,6 +270,7 @@ def transition_job(
         return job
 
 
+@_retry_sqlite_locks
 def create_or_reuse_job(minutes: int, refresh: bool = True, kind: str = BriefingJob.Kind.DAILY) -> tuple[BriefingJob, bool]:
     """Create a queued job, or return the equivalent active one idempotently."""
     minutes = int(minutes)
@@ -270,6 +319,7 @@ def create_or_reuse_job(minutes: int, refresh: bool = True, kind: str = Briefing
         return job, False
 
 
+@_retry_sqlite_locks
 def recover_stale_jobs(stale_after: timedelta = DEFAULT_STALE_AFTER) -> int:
     """Return genuinely abandoned running work to the retry queue.
 
@@ -314,6 +364,7 @@ def recover_stale_jobs(stale_after: timedelta = DEFAULT_STALE_AFTER) -> int:
     return recovered
 
 
+@_retry_sqlite_locks
 def claim_next_job(worker_id: str | None = None) -> BriefingJob | None:
     """Claim the FIFO job only while this worker owns the global lease."""
     worker_id = worker_id or DEFAULT_WORKER_ID
@@ -419,6 +470,7 @@ def serialize_job(job: BriefingJob) -> dict[str, Any]:
     }
 
 
+@_retry_sqlite_locks
 def requeue_job(job_id, *, event_type: str, message: str) -> BriefingJob:
     """Reset a retryable failed job to the durable retry queue."""
     with transaction.atomic():
@@ -454,6 +506,7 @@ def requeue_job(job_id, *, event_type: str, message: str) -> BriefingJob:
         return job
 
 
+@_retry_sqlite_locks
 def park_retryable_failure(job_id) -> BriefingJob | None:
     """Park a retryable failure back into the durable retry queue with backoff.
 
@@ -491,6 +544,7 @@ def park_retryable_failure(job_id) -> BriefingJob | None:
         return job
 
 
+@_retry_sqlite_locks
 def cancel_job(job_id) -> BriefingJob:
     """Make cancellation terminal; workers may only observe it, never overwrite it."""
     with transaction.atomic():
@@ -509,6 +563,7 @@ def cancel_job(job_id) -> BriefingJob:
 
 
 
+@_retry_sqlite_locks
 def defer_for_content(
     job_id,
     worker_id: str,

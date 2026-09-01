@@ -27,6 +27,9 @@ from brain.briefing_jobs import (
     park_retryable_failure,
     require_active_job,
     transition_job,
+    _retry_sqlite_locks,
+    _retry_sqlite_locks,
+    _with_sqlite_lock_retry,
 )
 from brain.job_errors import classify_job_error, diagnose_job_error, sanitize_error_details
 from brain.models import BriefingChunk, BriefingJob, VoiceSummary
@@ -218,6 +221,7 @@ def _stage(job_id, worker_id: str, stage: str, event_type: str, message: str, **
     return changed
 
 
+@_retry_sqlite_locks
 def _plan_chunks(job_id, worker_id: str) -> list[BriefingChunk]:
     """Create persistent chunks once; a retry reuses valid completed output."""
     with transaction.atomic():
@@ -258,6 +262,7 @@ def _chunk_relative_path(job_id, chunk: BriefingChunk) -> str:
     return f"voice/chunks/{job_id}/chunk-{chunk.ordinal:03d}.wav"
 
 
+@_retry_sqlite_locks
 def _mark_chunk_cancelled(job_id, chunk_id) -> None:
     with transaction.atomic():
         job = BriefingJob.objects.select_for_update().get(pk=job_id)
@@ -269,6 +274,7 @@ def _mark_chunk_cancelled(job_id, chunk_id) -> None:
             chunk.save(update_fields=["status", "output", "duration_seconds", "updated_at"])
 
 
+@_retry_sqlite_locks
 def _mark_chunk_failed(job_id, worker_id: str, chunk_id, exc: Exception) -> None:
     with transaction.atomic():
         job = BriefingJob.objects.select_for_update().get(pk=job_id)
@@ -305,41 +311,48 @@ def _mark_chunk_failed(job_id, worker_id: str, chunk_id, exc: Exception) -> None
         )
 
 
+@_retry_sqlite_locks
 def _generate_one_chunk(job_id, worker_id: str, chunk_id, tts_session) -> BriefingChunk:
     """Generate one durable chunk; completed valid output is reused on retry."""
     _ensure_owned(job_id, worker_id)
-    with transaction.atomic():
-        job = BriefingJob.objects.select_for_update().get(pk=job_id)
-        chunk = BriefingChunk.objects.select_for_update().get(pk=chunk_id)
-        if job.status == BriefingJob.Status.CANCELLED:
-            raise BriefingJobCancelled("Briefing job was cancelled")
-        if job.status != BriefingJob.Status.RUNNING or job.worker_id != worker_id:
-            raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
-        if chunk.status == BriefingChunk.Status.COMPLETED and chunk.output:
-            existing = Path(settings.MEDIA_ROOT) / chunk.output.name
-            try:
-                _validate_wav(existing)
-                return chunk
-            except (OSError, ValueError, wave.Error, TTSUnavailableError):
+
+    def start_chunk():
+        with transaction.atomic():
+            job = BriefingJob.objects.select_for_update().get(pk=job_id)
+            chunk = BriefingChunk.objects.select_for_update().get(pk=chunk_id)
+            if job.status == BriefingJob.Status.CANCELLED:
+                raise BriefingJobCancelled("Briefing job was cancelled")
+            if job.status != BriefingJob.Status.RUNNING or job.worker_id != worker_id:
+                raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
+            if chunk.status == BriefingChunk.Status.COMPLETED and chunk.output:
+                existing = Path(settings.MEDIA_ROOT) / chunk.output.name
+                try:
+                    _validate_wav(existing)
+                    return chunk, None, None, None, True
+                except (OSError, ValueError, wave.Error, TTSUnavailableError):
+                    chunk.status = BriefingChunk.Status.PENDING
+                    chunk.output = ""
+                    chunk.duration_seconds = 0.0
+            elif chunk.status == BriefingChunk.Status.RUNNING:
                 chunk.status = BriefingChunk.Status.PENDING
                 chunk.output = ""
                 chunk.duration_seconds = 0.0
-        elif chunk.status == BriefingChunk.Status.RUNNING:
-            chunk.status = BriefingChunk.Status.PENDING
-            chunk.output = ""
-            chunk.duration_seconds = 0.0
-        chunk.status = BriefingChunk.Status.RUNNING
-        chunk.attempts += 1
-        chunk.error_code = ""
-        chunk.error_message = ""
-        chunk.error_details = {}
-        chunk.save(update_fields=[
-            "status", "attempts", "output", "duration_seconds", "error_code",
-            "error_message", "error_details", "updated_at",
-        ])
-        text = chunk.text
-        seed = chunk.seed
-        ordinal = chunk.ordinal
+            chunk.status = BriefingChunk.Status.RUNNING
+            chunk.attempts += 1
+            chunk.error_code = ""
+            chunk.error_message = ""
+            chunk.error_details = {}
+            chunk.save(update_fields=[
+                "status", "attempts", "output", "duration_seconds", "error_code",
+                "error_message", "error_details", "updated_at",
+            ])
+            return chunk, chunk.text, chunk.seed, chunk.ordinal, False
+
+    chunk, text, seed, ordinal, already_completed = _with_sqlite_lock_retry(
+        start_chunk, label="start_tts_chunk"
+    )
+    if already_completed:
+        return chunk
 
     relative = _chunk_relative_path(job_id, chunk)
     output = Path(settings.MEDIA_ROOT) / relative
@@ -362,46 +375,50 @@ def _generate_one_chunk(job_id, worker_id: str, chunk_id, tts_session) -> Briefi
         _mark_chunk_failed(job_id, worker_id, chunk_id, exc)
         raise
 
-    with transaction.atomic():
-        job = BriefingJob.objects.select_for_update().get(pk=job_id)
-        current = BriefingChunk.objects.select_for_update().get(pk=chunk_id)
-        if job.status == BriefingJob.Status.CANCELLED:
-            output.unlink(missing_ok=True)
-            current.status = BriefingChunk.Status.CANCELLED
-            current.output = ""
-            current.duration_seconds = 0.0
-            current.save(update_fields=["status", "output", "duration_seconds", "updated_at"])
-            raise BriefingJobCancelled("Briefing job was cancelled")
-        if job.status != BriefingJob.Status.RUNNING or job.worker_id != worker_id:
-            output.unlink(missing_ok=True)
-            raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
-        current.status = BriefingChunk.Status.COMPLETED
-        current.output.name = relative
-        current.duration_seconds = float(metadata["duration_seconds"])
-        current.route = str(info.get("route") or info.get("host") or "")
-        current.save(update_fields=["status", "output", "duration_seconds", "route", "updated_at"])
-        job.progress_current = job.chunks.filter(status=BriefingChunk.Status.COMPLETED).count()
-        job.progress_total = job.chunks.count()
-        if current.route:
-            job.route = current.route
-        if "pc_was_online" in info:
-            job.pc_was_online = bool(info["pc_was_online"])
-        if info.get("pc_woken_by_job"):
-            job.pc_woken_by_job = True
-        job.heartbeat_at = timezone.now()
-        job.save(update_fields=[
-            "progress_current", "progress_total", "route", "pc_was_online",
-            "pc_woken_by_job", "heartbeat_at",
-        ])
-        append_job_event(
-            job,
-            "chunk_completed",
-            f"Generated audio chunk {ordinal + 1} of {job.progress_total}",
-            {"chunk": ordinal, "route": current.route, "duration_seconds": current.duration_seconds},
-        )
-        return current
+    def complete_chunk():
+        with transaction.atomic():
+            job = BriefingJob.objects.select_for_update().get(pk=job_id)
+            current = BriefingChunk.objects.select_for_update().get(pk=chunk_id)
+            if job.status == BriefingJob.Status.CANCELLED:
+                output.unlink(missing_ok=True)
+                current.status = BriefingChunk.Status.CANCELLED
+                current.output = ""
+                current.duration_seconds = 0.0
+                current.save(update_fields=["status", "output", "duration_seconds", "updated_at"])
+                raise BriefingJobCancelled("Briefing job was cancelled")
+            if job.status != BriefingJob.Status.RUNNING or job.worker_id != worker_id:
+                output.unlink(missing_ok=True)
+                raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
+            current.status = BriefingChunk.Status.COMPLETED
+            current.output.name = relative
+            current.duration_seconds = float(metadata["duration_seconds"])
+            current.route = str(info.get("route") or info.get("host") or "")
+            current.save(update_fields=["status", "output", "duration_seconds", "route", "updated_at"])
+            job.progress_current = job.chunks.filter(status=BriefingChunk.Status.COMPLETED).count()
+            job.progress_total = job.chunks.count()
+            if current.route:
+                job.route = current.route
+            if "pc_was_online" in info:
+                job.pc_was_online = bool(info["pc_was_online"])
+            if info.get("pc_woken_by_job"):
+                job.pc_woken_by_job = True
+            job.heartbeat_at = timezone.now()
+            job.save(update_fields=[
+                "progress_current", "progress_total", "route", "pc_was_online",
+                "pc_woken_by_job", "heartbeat_at",
+            ])
+            append_job_event(
+                job,
+                "chunk_completed",
+                f"Generated audio chunk {ordinal + 1} of {job.progress_total}",
+                {"chunk": ordinal, "route": current.route, "duration_seconds": current.duration_seconds},
+            )
+            return current
+
+    return _with_sqlite_lock_retry(complete_chunk, label="complete_tts_chunk")
 
 
+@_retry_sqlite_locks
 def _publish(job_id, worker_id: str) -> BriefingJob:
     """Create a public VoiceSummary only after every durable chunk validates."""
     job = _ensure_owned(job_id, worker_id)
@@ -413,40 +430,45 @@ def _publish(job_id, worker_id: str) -> BriefingJob:
     final_path = Path(settings.MEDIA_ROOT) / final_relative
     try:
         metadata = _concat_wavs(paths, final_path)
-        with transaction.atomic():
-            locked = BriefingJob.objects.select_for_update().get(pk=job_id)
-            if locked.status == BriefingJob.Status.CANCELLED:
-                raise BriefingJobCancelled("Briefing job was cancelled")
-            if locked.status != BriefingJob.Status.RUNNING or locked.worker_id != worker_id:
-                raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
-            summary = VoiceSummary.objects.create(
-                kind=VoiceSummary.Kind.DAILY,
-                title=f"Briefing · around {locked.requested_minutes} min · {timezone.localdate().isoformat()}",
-                script=locked.script,
-                audio=final_relative,
-                duration_seconds=float(metadata["duration_seconds"]),
-                model=DAILY_MODEL,
-                story_ids=locked.selected_story_ids,
-            )
-            locked.completed_summary = summary
-            locked.status = BriefingJob.Status.COMPLETED
-            locked.stage = BriefingJob.Stage.COMPLETED
-            locked.completed_at = timezone.now()
-            locked.progress_current = locked.progress_total
-            locked.retryable = False
-            locked.save(update_fields=[
-                "completed_summary", "status", "stage", "completed_at", "progress_current", "retryable",
-            ])
-            append_job_event(locked, "published", "Validated audio published to the briefing archive", {
-                "summary_id": summary.pk,
-                "duration_seconds": metadata["duration_seconds"],
-            })
-            return locked
+
+        def persist_publication():
+            with transaction.atomic():
+                locked = BriefingJob.objects.select_for_update().get(pk=job_id)
+                if locked.status == BriefingJob.Status.CANCELLED:
+                    raise BriefingJobCancelled("Briefing job was cancelled")
+                if locked.status != BriefingJob.Status.RUNNING or locked.worker_id != worker_id:
+                    raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
+                summary = VoiceSummary.objects.create(
+                    kind=VoiceSummary.Kind.DAILY,
+                    title=f"Briefing · around {locked.requested_minutes} min · {timezone.localdate().isoformat()}",
+                    script=locked.script,
+                    audio=final_relative,
+                    duration_seconds=float(metadata["duration_seconds"]),
+                    model=DAILY_MODEL,
+                    story_ids=locked.selected_story_ids,
+                )
+                locked.completed_summary = summary
+                locked.status = BriefingJob.Status.COMPLETED
+                locked.stage = BriefingJob.Stage.COMPLETED
+                locked.completed_at = timezone.now()
+                locked.progress_current = locked.progress_total
+                locked.retryable = False
+                locked.save(update_fields=[
+                    "completed_summary", "status", "stage", "completed_at", "progress_current", "retryable",
+                ])
+                append_job_event(locked, "published", "Validated audio published to the briefing archive", {
+                    "summary_id": summary.pk,
+                    "duration_seconds": metadata["duration_seconds"],
+                })
+                return locked
+
+        return _with_sqlite_lock_retry(persist_publication, label="publish_briefing")
     except (BriefingJobCancelled, BriefingWorkerLeaseLost):
         final_path.unlink(missing_ok=True)
         raise
 
 
+@_retry_sqlite_locks
 def _fail_job(job_id, worker_id: str, exc: Exception) -> BriefingJob:
     """Persist a factual failure first, then attempt optional LLM interpretation."""
     current = BriefingJob.objects.get(pk=job_id)
