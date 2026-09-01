@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,53 @@ MAX_WAV_DURATION_SECONDS = int(os.environ.get('AKS_TTS_MAX_WAV_SECONDS', '3600')
 
 class TTSUnavailableError(RuntimeError):
     """Raised when the workstation TTS cannot be reached or fails."""
+
+
+def _terminate_process_group(process: subprocess.Popen) -> None:
+    """Stop a timed-out TTS process and every child it spawned."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        # The process group should already be gone; this is only a final reap
+        # fallback for unusual runtimes that do not honor group signals.
+        process.kill()
+        process.wait(timeout=5)
+
+
+def _run_bounded_process(
+    command: list[str],
+    *,
+    timeout: int,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess:
+    """Run an external TTS command with a killable process group."""
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE if input_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(process)
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def _pc_ssh_command(*args: str) -> list[str]:
@@ -207,7 +255,7 @@ def _split_jetson_text(text: str, max_chars: int = JETSON_CHUNK_MAX_CHARS) -> li
     return chunks
 
 
-def _build_jetson_remote_command(model: str, name: str) -> list[str]:
+def _build_jetson_remote_command(model: str, name: str, timeout: int | None = None) -> list[str]:
     """Build a shell-safe SSH command; narration is supplied through stdin."""
     harness_model = JETSON_HARNESS_MODELS.get(model, model)
     remote_code = (
@@ -217,6 +265,10 @@ def _build_jetson_remote_command(model: str, name: str) -> list[str]:
         f'raise SystemExit(subprocess.run([{json.dumps(JETSON_HARNESS)}, {json.dumps(harness_model)}, text, name, maxlen], check=False).returncode)'
     )
     remote_command = ' '.join([
+        'timeout',
+        '-k',
+        '5',
+        shlex.quote(f'{timeout}s') if timeout is not None else '3600s',
         'python3',
         '-c',
         shlex.quote(remote_code),
@@ -332,13 +384,10 @@ def _generate_jetson_chunk(text: str, model: str, name: str, output: Path, timeo
     remote_wav = f'{JETSON_OUTPUT_DIR}/{name}.wav'
     try:
         try:
-            generation = subprocess.run(
-                _build_jetson_remote_command(model, name),
-                input=text,
-                capture_output=True,
-                text=True,
+            generation = _run_bounded_process(
+                _build_jetson_remote_command(model, name, timeout),
+                input_text=text,
                 timeout=timeout,
-                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise TTSUnavailableError(
@@ -352,12 +401,8 @@ def _generate_jetson_chunk(text: str, model: str, name: str, output: Path, timeo
                 f'Jetson TTS failed (exit {generation.returncode}): {detail}'
             )
 
-        copy = subprocess.run(
-            _build_jetson_scp_command(remote_wav, output),
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+        copy = _run_bounded_process(
+            _build_jetson_scp_command(remote_wav, output), timeout=60
         )
         if copy.returncode != 0:
             raise TTSUnavailableError(
@@ -369,12 +414,8 @@ def _generate_jetson_chunk(text: str, model: str, name: str, output: Path, timeo
             raise TTSUnavailableError(f'Jetson returned an invalid WAV: {exc}') from exc
     finally:
         try:
-            subprocess.run(
-                _build_jetson_cleanup_command(name),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
+            _run_bounded_process(
+                _build_jetson_cleanup_command(name), timeout=30
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -406,7 +447,7 @@ def _generate_jetson_speech(text: str, output: Path, model: str, timeout: int) -
     }
 
 
-def _build_pc_remote_command(profile: dict[str, str], remote_output: str, seed: int | None = None) -> list[str]:
+def _build_pc_remote_command(profile: dict[str, str], remote_output: str, seed: int | None = None, timeout: int | None = None) -> list[str]:
     """Build a secure PC Qwen command; narration travels only on SSH stdin."""
     resolved_seed = int(seed) if seed is not None else 101
     remote_code = (
@@ -423,7 +464,12 @@ def _build_pc_remote_command(profile: dict[str, str], remote_output: str, seed: 
         'raise SystemExit(subprocess.run(command, check=False).returncode)'
     )
     remote_command = ' '.join([
-        'python3', '-c', shlex.quote(remote_code), shlex.quote(str(remote_output)),
+        'timeout',
+        '-k',
+        '5',
+        shlex.quote(f'{timeout}s') if timeout is not None else '3600s',
+        'python3',
+        '-c', shlex.quote(remote_code), shlex.quote(str(remote_output)),
     ])
     return _pc_ssh_command(remote_command)
 
@@ -447,9 +493,8 @@ def _cleanup_pc_remote_output(remote_output: str) -> None:
         'python3', '-c', shlex.quote(remote_code), shlex.quote(remote_output),
     ])
     try:
-        subprocess.run(
-            _pc_ssh_command(remote_command), capture_output=True, text=True,
-            timeout=PC_SSH_TIMEOUT + 15, check=False,
+        _run_bounded_process(
+            _pc_ssh_command(remote_command), timeout=PC_SSH_TIMEOUT + 15
         )
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -469,13 +514,10 @@ def _generate_pc_profile_speech(
     partial = output.with_name(f'.{output.name}.{uuid.uuid4().hex}.part')
     try:
         try:
-            generation = subprocess.run(
-                _build_pc_remote_command(profile, remote_output, seed),
-                input=text,
-                capture_output=True,
-                text=True,
+            generation = _run_bounded_process(
+                _build_pc_remote_command(profile, remote_output, seed, timeout),
+                input_text=text,
                 timeout=timeout,
-                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise TTSUnavailableError(f'PC Qwen TTS timed out after {timeout}s') from exc
@@ -485,12 +527,9 @@ def _generate_pc_profile_speech(
             detail = (generation.stderr or generation.stdout or '').strip()[-500:]
             raise TTSUnavailableError(f'PC Qwen TTS failed (exit {generation.returncode}): {detail}')
         try:
-            copied = subprocess.run(
+            copied = _run_bounded_process(
                 _build_pc_scp_command(remote_output, partial),
-                capture_output=True,
-                text=True,
                 timeout=min(timeout, 90),
-                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             raise TTSUnavailableError('Timed out while copying PC Qwen WAV') from exc
@@ -530,10 +569,10 @@ def _generate_pc_speech(text: str, output: Path, model: str, timeout: int) -> di
     """Generate on the PC through the existing workstation helper."""
     output = Path(output).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
+    proc = _run_bounded_process(
         [sys.executable, str(HELPER), '--model', model, '--text', text,
          '--output', str(output), '--overwrite', '--timeout', str(timeout)],
-        capture_output=True, text=True, timeout=timeout + 30,
+        timeout=timeout + 30,
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or '').strip()[-500:]
@@ -732,12 +771,7 @@ def generate_speech(
         '--timeout', str(timeout),
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout + 30,
-        )
+        proc = _run_bounded_process(cmd, timeout=timeout + 30)
     except subprocess.TimeoutExpired as exc:
         raise TTSUnavailableError(
             f'Workstation TTS timed out after {timeout}s (model {model})'

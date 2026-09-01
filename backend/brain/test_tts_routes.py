@@ -1,6 +1,8 @@
 from pathlib import Path
+import signal
+import subprocess
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from django.test import SimpleTestCase
 
@@ -11,6 +13,7 @@ from brain.tts import (
     SUPPORTED_MODELS,
     TTSUnavailableError,
     _build_pc_remote_command,
+    _run_bounded_process,
     generate_speech,
 )
 
@@ -40,6 +43,52 @@ class EllaProfileTests(SimpleTestCase):
         self.assertIn('--seed', remote)
         self.assertNotIn('higgs', remote)
         self.assertNotIn('kate', remote)
+
+
+class BoundedProcessTests(SimpleTestCase):
+    @patch('brain.tts.os.killpg')
+    @patch('brain.tts.subprocess.Popen')
+    def test_timeout_terminates_entire_process_group(self, popen, killpg):
+        process = Mock(pid=4321)
+        process.communicate.side_effect = subprocess.TimeoutExpired(['tts'], 7)
+        process.wait.return_value = None
+        popen.return_value = process
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _run_bounded_process(['tts'], timeout=7, input_text='hello')
+
+        popen.assert_called_once_with(
+            ['tts'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        killpg.assert_called_once_with(4321, signal.SIGTERM)
+        process.wait.assert_called_once_with(timeout=5)
+
+    @patch('brain.tts.os.killpg')
+    @patch('brain.tts.subprocess.Popen')
+    def test_timeout_escalates_to_sigkill_when_process_will_not_exit(
+        self, popen, killpg
+    ):
+        process = Mock(pid=9876)
+        process.communicate.side_effect = subprocess.TimeoutExpired(['tts'], 7)
+        process.wait.side_effect = [
+            subprocess.TimeoutExpired(['tts'], 5),
+            None,
+        ]
+        popen.return_value = process
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _run_bounded_process(['tts'], timeout=7)
+
+        self.assertEqual(
+            killpg.call_args_list,
+            [call(9876, signal.SIGTERM), call(9876, signal.SIGKILL)],
+        )
+        self.assertEqual(process.wait.call_args_list, [call(timeout=5), call(timeout=5)])
 
 
 class EllaRoutingTests(SimpleTestCase):
