@@ -28,7 +28,7 @@ function modelsForProvider(catalog, provider) {
   return catalog?.providers?.find((item) => item.id === provider)?.models || []
 }
 
-export function CurationSettings({ settings, saving = false, error = null, onSave }) {
+export function CurationSettings({ settings, saving = false, error = null, onSave, onScanTts, ttsScan }) {
   const curation = settings?.curation
   const options = useMemo(() => curation?.options || [], [curation?.options])
   const configuredProviders = useMemo(() => curation?.available_providers || [], [curation?.available_providers])
@@ -270,7 +270,7 @@ export function CurationSettings({ settings, saving = false, error = null, onSav
       </form>
       {error && <div className="settings-status settings-status--error" role="alert">{error}</div>}
     </section>
-    <TtsSettings settings={settings} saving={saving} error={error} onSave={onSave} />
+    <TtsSettings settings={settings} saving={saving} error={error} onSave={onSave} onScanTts={onScanTts} ttsScan={ttsScan} />
     </>
   )
 }

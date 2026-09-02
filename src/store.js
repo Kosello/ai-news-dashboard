@@ -17,6 +17,7 @@ import {
   resolveBriefingJob,
   retryBriefingJob,
   saveSettings,
+  scanTts,
   sendFeedback,
   teachInterests,
   triggerIngest,
@@ -41,6 +42,7 @@ export const useStore = create((set, get) => ({
   settingsOpen: false,
   settingsSaving: false,
   settingsError: null,
+  ttsScan: null,
 
   // Open story drawer
   focusedNodeId: null,
@@ -132,6 +134,19 @@ export const useStore = create((set, get) => ({
       set({ settings })
     } catch (error) {
       set({ settingsError: String(error.message || error) })
+    }
+  },
+
+  // Scan local TTS engines/voices on known hosts
+  scanTts: async () => {
+    set({ settingsSaving: true, settingsError: null })
+    try {
+      const result = await scanTts()
+      set({ settingsSaving: false, ttsScan: result?.scan || null })
+      return result?.scan || null
+    } catch (error) {
+      set({ settingsError: String(error.message || error), settingsSaving: false })
+      return null
     }
   },
 

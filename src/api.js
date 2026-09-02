@@ -83,6 +83,14 @@ export function fetchStream(since = null, limit = 50) {
   return request(`/stream/?${query}`)
 }
 
+export function scanTts() {
+  return request('/settings/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scan_tts: true }),
+  })
+}
+
 export function saveSettings(patch) {
   return request('/settings/', {
     method: 'POST',

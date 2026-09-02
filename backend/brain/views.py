@@ -18,7 +18,7 @@ from brain.routing import (
     validate_route_model,
 )
 from brain.provider_catalog import ProviderCatalogError, get_provider_catalog
-from brain.tts_routing import get_tts_settings, handle_tts_provider, save_tts_selection
+from brain.tts_routing import get_tts_settings, handle_tts_provider, save_tts_selection, scan_local_tts
 from brain.serializers import StoryDetailSerializer, StoryListSerializer
 from ingest.pipeline import personal_signal_score, run_ingest
 
@@ -241,6 +241,9 @@ def settings_view(request):
             save_tts_selection(tts.get('primary'), tts.get('fallbacks', []))
         if 'tts_provider' in data:
             handle_tts_provider(data['tts_provider'])
+        if 'scan_tts' in data:
+            scan = scan_local_tts()
+            return Response({'scan': scan})
     except ValueError as exc:
         return Response({'detail': str(exc)}, status=400)
 

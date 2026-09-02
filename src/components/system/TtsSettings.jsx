@@ -7,7 +7,7 @@ function voiceLabel(voice) {
   return typeof voice === 'string' ? voice : `${voice.name || voice.id}${voice.language ? ` (${voice.language})` : ''}`
 }
 
-export function TtsSettings({ settings, saving = false, error = null, onSave }) {
+export function TtsSettings({ settings, saving = false, error = null, onSave, onScanTts, ttsScan }) {
   const tts = settings?.tts
   const providers = useMemo(() => tts?.providers || [], [tts?.providers])
   const primary = tts?.primary?.key || ''
@@ -16,6 +16,8 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
   const [selectedFallbacks, setSelectedFallbacks] = useState(fallbacks)
   const [form, setForm] = useState({ ...EMPTY_FORM })
   const [editing, setEditing] = useState(null)
+  const [scanning, setScanning] = useState(false)
+  const [scanError, setScanError] = useState(null)
 
   const enabledProviders = useMemo(() => providers.filter((p) => p.enabled), [providers])
 
@@ -90,6 +92,42 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
     })
     if (result) setEditing(null)
   }
+
+  const runScan = async () => {
+    setScanning(true)
+    setScanError(null)
+    try {
+      await onScanTts()
+    } catch (err) {
+      setScanError(String(err?.message || err))
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  const addFromScan = async (engine) => {
+    const result = await onSave({
+      tts_provider: {
+        action: 'create',
+        label: engine.label,
+        kind: engine.kind,
+        host: engine.host,
+        user: 'kosello',
+        model_name: engine.model_name,
+        voice: engine.voice,
+        base_url: '',
+        key_env: '',
+      },
+    })
+    if (result) {
+      // refresh scan so the newly added provider shows as already present
+      await onScanTts()
+    }
+  }
+
+  const scanEngines = ttsScan?.engines || []
+  const scanHosts = ttsScan?.hosts || {}
+  const existingKeys = new Set(providers.map((p) => p.key))
 
   const renderVoiceSelect = (provider, value, onChange) => {
     const voices = provider?.voices || []
@@ -208,6 +246,34 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
           </div>
         ))}
       </div>
+
+      <div className="settings-subheading"><div><span className="eyebrow">Scan local voices</span><h3>Discover TTS engines on your machines</h3></div></div>
+      <p className="muted-copy">Probe the PC and Jetson for installed TTS engines and their voices, then add them to the catalog with one click.</p>
+      <div className="settings-card__actions">
+        <button type="button" className="secondary-button" onClick={runScan} disabled={scanning || saving}>{scanning ? 'Scanning…' : 'Scan local voices'}</button>
+      </div>
+      {scanError && <div className="settings-status settings-status--error" role="alert">{scanError}</div>}
+      {scanEngines.length > 0 && (
+        <div className="route-option-grid">
+          {scanEngines.map((engine) => {
+            const already = existingKeys.has(engine.key)
+            const hostReachable = scanHosts[engine.host]?.reachable
+            return (
+              <div className={`route-option ${already ? 'route-option--disabled' : ''}`} key={engine.key}>
+                <div className="route-option__copy">
+                  <strong>{engine.label}</strong>
+                  <span>{engine.host} · <code>{engine.model_name}</code>{engine.voices?.length ? ` · ${engine.voices.length} voice${engine.voices.length === 1 ? '' : 's'}` : ''}</span>
+                </div>
+                <span className="route-option__state">{already ? 'Added' : hostReachable === false ? 'Host offline' : 'Discovered'}</span>
+                <div className="route-option__actions">
+                  {!already && <button type="button" className="text-action" onClick={() => addFromScan(engine)} disabled={saving}>Add</button>}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      {ttsScan && scanEngines.length === 0 && <p className="muted-copy">No TTS engines discovered. Check that the PC and Jetson are reachable.</p>}
 
       <form className="add-route-form" onSubmit={addProvider}>
         <div className="settings-subheading"><div><span className="eyebrow">Add a voice</span><h3>Attach your own model or endpoint</h3></div></div>

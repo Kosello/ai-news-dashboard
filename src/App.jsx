@@ -52,6 +52,8 @@ export default function App() {
   const loadStories = useStore((state) => state.loadStories)
   const loadSettings = useStore((state) => state.loadSettings)
   const updateSettings = useStore((state) => state.updateSettings)
+  const scanTts = useStore((state) => state.scanTts)
+  const ttsScan = useStore((state) => state.ttsScan)
   const loadQueue = useStore((state) => state.loadQueue)
   const loadInterests = useStore((state) => state.loadInterests)
   const loadVoice = useStore((state) => state.loadVoice)
@@ -225,7 +227,7 @@ export default function App() {
     if (activeView === 'you') {
       return <YouView interests={interests} interestMessage={interestMessage} onTeach={handleTeach} onOpenSettings={() => navigate('system')} />
     }
-    if (activeView === 'system') return <SystemView queueCount={queueCount} settings={settings} settingsSaving={settingsSaving} settingsError={settingsError} onSaveSettings={updateSettings} />
+    if (activeView === 'system') return <SystemView queueCount={queueCount} settings={settings} settingsSaving={settingsSaving} settingsError={settingsError} onSaveSettings={updateSettings} onScanTts={scanTts} ttsScan={ttsScan} />
     return (
       <>
         {error && <div className="global-error" role="alert"><div><strong>We couldn’t load the latest feed.</strong><span>{error}</span></div><button type="button" className="secondary-button" onClick={loadStories}>Retry</button></div>}

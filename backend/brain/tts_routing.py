@@ -101,6 +101,136 @@ def _provider_map() -> dict[str, TTSProvider]:
     return {p.key: p for p in _all_providers()}
 
 
+def _run_scan_ssh(host: str, command: str, timeout: int = 8) -> str:
+    """Run a read-only discovery command over SSH; return stdout or raise."""
+    if host == 'pc':
+        cmd = _pc_ssh_command(command)
+    elif host == 'jetson':
+        cmd = _jetson_ssh_command(command)
+    else:
+        raise OSError(f'unknown scan host: {host}')
+    try:
+        proc = _run_bounded_process(cmd, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise OSError(f'scan timeout on {host}') from exc
+    if proc.returncode != 0:
+        raise OSError(f'scan failed on {host} (exit {proc.returncode})')
+    return (proc.stdout or '').strip()
+
+
+# Kokoro voice catalog (stable, shipped with the model). The CLI accepts any
+# of these voice ids via -m.
+KOKORO_VOICES = [
+    {'id': 'af_heart', 'name': 'Heart', 'language': 'en'},
+    {'id': 'af_nicole', 'name': 'Nicole', 'language': 'en'},
+    {'id': 'am_michael', 'name': 'Michael', 'language': 'en'},
+    {'id': 'af_river', 'name': 'River', 'language': 'en'},
+    {'id': 'bm_lewis', 'name': 'Lewis', 'language': 'en'},
+    {'id': 'af_bella', 'name': 'Bella', 'language': 'en'},
+    {'id': 'am_adam', 'name': 'Adam', 'language': 'en'},
+    {'id': 'af_sarah', 'name': 'Sarah', 'language': 'en'},
+    {'id': 'am_george', 'name': 'George', 'language': 'en'},
+    {'id': 'bf_emma', 'name': 'Emma', 'language': 'en'},
+]
+
+
+def _scan_pc() -> dict[str, object]:
+    """Discover TTS engines/voices on the PC (Kokoro CLI + Qwen LoRA voices)."""
+    engines = []
+    # Kokoro CLI present?
+    try:
+        kokoro_bin = _run_scan_ssh('pc', 'command -v /home/kosello/.venvs/kokoro-venv/bin/kokoro || command -v kokoro')
+    except OSError:
+        kokoro_bin = ''
+    if kokoro_bin:
+        engines.append({
+            'key': 'kokoro',
+            'label': 'Kokoro',
+            'kind': 'local_ssh',
+            'host': 'pc',
+            'model_name': 'kokoro',
+            'voice': 'af_heart',
+            'voices': KOKORO_VOICES,
+            'remote_command': '/home/kosello/.venvs/kokoro-venv/bin/kokoro -m {voice} -o {output} -t {text}',
+        })
+    # Qwen LoRA adapter dirs -> custom voices
+    try:
+        lora_dirs = _run_scan_ssh('pc', 'ls -d /home/kosello/*-ella-lora /home/kosello/*-kate-lora 2>/dev/null')
+    except OSError:
+        lora_dirs = ''
+    for line in lora_dirs.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name = line.rstrip('/').split('/')[-1]
+        # e.g. qwen-ella-lora -> qwen-ella, higgs-kate-lora -> higgs-kate
+        stem = name.replace('-lora', '')
+        engines.append({
+            'key': stem,
+            'label': f'Qwen {stem}',
+            'kind': 'local_ssh',
+            'host': 'pc',
+            'model_name': 'ella-v1-17b',
+            'voice': 'ella',
+            'voices': [{'id': 'ella', 'name': stem, 'language': 'en'}],
+            'adapter_dir': line,
+        })
+    return {'reachable': True, 'engines': engines}
+
+
+def _scan_jetson() -> dict[str, object]:
+    """Discover TTS engines on the Jetson (Ella harness)."""
+    engines = []
+    try:
+        harness = _run_scan_ssh('jetson', 'ls /home/kosello/tts-test/jetson_gen.py 2>/dev/null')
+    except OSError:
+        harness = ''
+    if harness:
+        engines.append({
+            'key': 'ella-jetson',
+            'label': 'Ella 0.6B (Jetson)',
+            'kind': 'local_ssh',
+            'host': 'jetson',
+            'model_name': 'ella-v1-06b',
+            'voice': 'ella',
+            'voices': [{'id': 'ella', 'name': 'Ella', 'language': 'en'}],
+        })
+    return {'reachable': True, 'engines': engines}
+
+
+def _host_reachable(host: str) -> bool:
+    """Probe whether a scan host is reachable over SSH right now."""
+    try:
+        _run_scan_ssh(host, 'true')
+        return True
+    except OSError:
+        return False
+
+
+def scan_local_tts() -> dict[str, object]:
+    """Probe known hosts for local TTS engines and their voices.
+
+    Returns a non-secret catalog of discoverable engines grouped by host,
+    plus per-host reachability. Used by the settings UI to auto-populate
+    the provider catalog instead of manual entry.
+    """
+    hosts = {}
+    for host, scanner in (('pc', _scan_pc), ('jetson', _scan_jetson)):
+        reachable = _host_reachable(host)
+        if not reachable:
+            hosts[host] = {'reachable': False, 'error': 'host unreachable', 'engines': []}
+            continue
+        try:
+            hosts[host] = scanner()
+            hosts[host]['reachable'] = True
+        except OSError as exc:
+            hosts[host] = {'reachable': False, 'error': str(exc), 'engines': []}
+    engines = []
+    for host in ('pc', 'jetson'):
+        engines.extend(hosts[host].get('engines', []))
+    return {'hosts': hosts, 'engines': engines}
+
+
 def get_tts_plan() -> dict[str, object]:
     """Return the active primary/fallback TTS provider plan."""
     providers = _provider_map()
