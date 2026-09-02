@@ -123,7 +123,26 @@ class BrainClient:
 
         raise last_error
 
-    def chat_json(self, system, user, max_tokens=None, stage='classify', story=None, signal=None, reasoning_effort='max'):
+    @staticmethod
+    def _validate_schema(parsed, schema):
+        """Check a parsed dict against a required-fields schema.
+
+        schema is a dict mapping field name -> expected type (e.g. str).
+        Returns None if valid, or a human-readable error string.
+        """
+        if schema is None:
+            return None
+        if not isinstance(parsed, dict):
+            return f"expected a JSON object, got {type(parsed).__name__}"
+        for field, expected_type in schema.items():
+            if field not in parsed:
+                return f"missing required field: {field}"
+            value = parsed[field]
+            if not isinstance(value, expected_type):
+                return f"field {field!r} has wrong type: expected {expected_type.__name__}, got {type(value).__name__}"
+        return None
+
+    def chat_json(self, system, user, max_tokens=None, stage='classify', story=None, signal=None, reasoning_effort='max', schema=None):
         """Chat completion that must return a JSON object. Parses and validates.
 
         The model emits a `reasoning` field that consumes part of the token
@@ -146,7 +165,8 @@ class BrainClient:
                 reasoning_effort=reasoning_effort,
             )
             parsed = self._parse_json(content)
-            if isinstance(parsed, dict):
+            schema_error = self._validate_schema(parsed, schema)
+            if isinstance(parsed, dict) and schema_error is None:
                 BrainLog.objects.create(
                     stage=stage, story=story, signal=signal,
                     system_prompt=system, user_prompt=user, response=content,
@@ -170,14 +190,15 @@ class BrainClient:
                 reasoning_effort=reasoning_effort,
             )
             parsed = self._parse_json(content)
-            if isinstance(parsed, dict):
+            schema_error = self._validate_schema(parsed, schema)
+            if isinstance(parsed, dict) and schema_error is None:
                 BrainLog.objects.create(
                     stage=stage, story=story, signal=signal,
                     system_prompt=system, user_prompt=user, response=content,
                     ok=True, duration_ms=int((_time.monotonic() - started) * 1000),
                 )
                 return parsed
-            raise BrainError(f'Brain returned invalid JSON object twice: {content[:200]}')
+            raise BrainError(f'Brain returned invalid JSON object twice: {schema_error or content[:200]}')
         except BrainError as exc:
             BrainLog.objects.create(
                 stage=stage, story=story, signal=signal,

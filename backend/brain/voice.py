@@ -94,6 +94,7 @@ def _compose(brain, system, user, max_tokens, stage, story=None):
         stage=stage,
         story=story,
         reasoning_effort='medium',
+        schema={'script': str},
     )
     script = (result.get('script') or '').strip()
     if not script:
