@@ -5,6 +5,7 @@ import logging
 import threading
 
 from django.db.models import Q
+from datetime import timedelta
 from django.utils import timezone
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
@@ -295,6 +296,15 @@ def health_view(request):
         return JsonResponse({"status": "degraded", "db": False}, status=503)
 
 
+def _generation_queue_position(job) -> int:
+    """How many other active jobs run before this one."""
+    from brain.models import BriefingJob
+    return BriefingJob.objects.filter(
+        status__in=(BriefingJob.Status.QUEUED, BriefingJob.Status.RETRYING),
+        requested_at__lt=job.requested_at,
+    ).count()
+
+
 @api_view(['GET'])
 def queue_view(request):
     """Moderation queue status + preview for the dashboard header.
@@ -378,6 +388,53 @@ def queue_view(request):
     else:
         briefing_waiting_on = None
 
+    # Visible generation queue: what each briefing job is REALLY doing,
+    # with the per-run moderation counts it is actually waiting on.
+    from brain.models import BriefingJob
+    from ingest.content_worker import content_status_for_run
+
+    active_jobs = BriefingJob.objects.filter(
+        status__in=(BriefingJob.Status.QUEUED, BriefingJob.Status.RUNNING, BriefingJob.Status.RETRYING),
+    ).order_by('requested_at', 'id')
+    generation_jobs = []
+    for job in active_jobs[:5]:
+        entry = {
+            'id': str(job.pk),
+            'requested_minutes': job.requested_minutes,
+            'status': job.status,
+            'stage': job.stage,
+            'progress_current': job.progress_current,
+            'progress_total': job.progress_total,
+            'queue_position': _generation_queue_position(job),
+            'ingest_run_id': job.ingest_run_id,
+            'requested_at': job.requested_at.isoformat(),
+            'started_at': job.started_at.isoformat() if job.started_at else None,
+            'heartbeat_at': job.heartbeat_at.isoformat() if job.heartbeat_at else None,
+            'route': job.route,
+            'retry_count': job.retry_count,
+            'next_attempt_at': job.next_attempt_at.isoformat() if job.next_attempt_at else None,
+            'content_deadline_at': job.content_deadline_at.isoformat() if job.content_deadline_at else None,
+            'content': None,
+        }
+        if job.ingest_run_id:
+            try:
+                entry['content'] = content_status_for_run(job.ingest_run_id)
+            except Exception:
+                entry[''] = None
+        generation_jobs.append(entry)
+
+    # Split the global pending count into live vs frozen backlog.
+    # Frozen = signals whose ingest run's dispatch is disabled or exhausted
+    # (the blocked moderation backlog awaiting operator review).
+    live_dispatch_runs = set(
+        ModerationDispatch.objects.filter(
+            execution_enabled=True,
+        ).values_list('ingest_run_id', flat=True)
+    )
+    pending_qs = Signal.objects.filter(moderation=Signal.Moderation.PENDING)
+    backlog_count = pending_qs.exclude(ingest_run_id__in=live_dispatch_runs).count()
+    live_pending_count = pending_qs.filter(ingest_run_id__in=live_dispatch_runs).count()
+
     return Response({
         'moderation': {
             'state': dispatch_state,
@@ -387,8 +444,13 @@ def queue_view(request):
             'retry_at': dispatch_retry_at,
             'error': dispatch_error,
         },
+        'generation': {
+            'jobs': generation_jobs,
+        },
         'briefing_waiting_on': briefing_waiting_on,
         'pending_count': pending.count(),
+        'pending_live_count': live_pending_count,
+        'pending_backlog_count': backlog_count,
         'reviewing_count': Signal.objects.filter(moderation=Signal.Moderation.REVIEWING).count(),
         'publication_queued_count': publication.filter(status=SignalPublicationJob.Status.QUEUED).count(),
         'publication_running_count': publication.filter(status=SignalPublicationJob.Status.RUNNING).count(),

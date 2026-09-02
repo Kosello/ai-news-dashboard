@@ -251,3 +251,21 @@
 .queue-waiting { opacity: .8; }
 .queue-copy-btn { margin-left: auto; font-size: 10px; text-transform: uppercase; letter-spacing: .08em; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: 6px; padding: 2px 8px; cursor: pointer; }
 .queue-error-text { font-family: monospace; font-size: 11px; word-break: break-all; white-space: pre-wrap; }
+
+/* ── Visible audio-generation queue ─────────────────────────── */
+.queue-generation { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid rgba(125,211,252,.25); border-radius: 10px; margin: 0 0 10px; }
+.queue-generation-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.queue-generation-head small { opacity: .75; }
+.queue-gen-job { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid rgba(125,211,252,.18); border-radius: 8px; background: rgba(8,15,25,.35); }
+.queue-gen-job__top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.queue-gen-job__top small { opacity: .8; }
+.queue-gen-job__progress { height: 4px; border-radius: 999px; background: rgba(125,211,252,.15); overflow: hidden; }
+.queue-gen-job__progress span { display: block; height: 100%; background: linear-gradient(90deg, #38bdf8, #22d3ee); }
+.queue-gen-job__waiting { opacity: .8; }
+.queue-gen-job__meta { display: flex; gap: 10px; flex-wrap: wrap; }
+.queue-gen-job__meta small { opacity: .6; }
+.queue-gen-job__steps { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; margin: 2px 0 0; padding: 0; }
+.queue-gen-job__steps li { font-size: 10px; letter-spacing: .05em; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; border: 1px solid rgba(148,163,184,.3); color: rgba(148,163,184,.55); }
+.queue-gen-job__steps li.done { color: rgba(74,222,128,.8); border-color: rgba(74,222,128,.35); }
+.queue-gen-job__steps li.now { color: #38bdf8; border-color: rgba(56,189,248,.6); background: rgba(56,189,248,.08); }
+.queue-backlog-note { color: rgba(251,191,36,.85); }

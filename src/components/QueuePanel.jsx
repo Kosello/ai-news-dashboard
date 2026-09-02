@@ -26,6 +26,51 @@ const STATE_LABELS = {
   moderated: 'Moderated',
 }
 
+const GEN_STAGE_LABELS = {
+  queued: 'Waiting in queue',
+  refreshing: 'Refreshing news feeds',
+  waiting_for_moderation: 'Waiting for model review',
+  waiting_for_publication: 'Publishing approved stories',
+  selecting: 'Selecting stories',
+  composing: 'Writing briefing script',
+  tts_planning: 'Planning audio route',
+  tts_generating: 'Generating audio',
+  validating: 'Validating audio',
+  publishing: 'Publishing briefing',
+}
+
+const GEN_STAGE_ORDER = [
+  'refreshing', 'waiting_for_moderation', 'waiting_for_publication',
+  'selecting', 'composing', 'tts_planning', 'tts_generating', 'validating', 'publishing',
+]
+
+function genStageLabel(job) {
+  if (job.stage === 'tts_generating' && job.progress_total > 0) {
+    return `Generating audio · chunk ${job.progress_current || 0} of ${job.progress_total}`
+  }
+  return GEN_STAGE_LABELS[job.stage] || job.stage || 'Preparing'
+}
+
+function genWaitingOn(job) {
+  const content = job.content
+  if (!content) return null
+  if (content.pending > 0 || content.reviewing > 0) {
+    const bits = []
+    if (content.pending) bits.push(`${content.pending} awaiting review`)
+    if (content.reviewing) bits.push(`${content.reviewing} reviewing`)
+    return `Model review · ${bits.join(' · ')}`
+  }
+  if (content.publication_pending > 0) {
+    return `Story publication · ${content.publication_pending} publishing`
+  }
+  return null
+}
+
+function genElapsedLabel(requestedAt) {
+  if (!requestedAt) return null
+  return timeAgo(requestedAt)
+}
+
 function CopyButton({ text }) {
   const [copied, setCopied] = useState(false)
   return (
@@ -52,11 +97,15 @@ export function QueuePanel() {
   if (!queueOpen) return null
 
   const pending = queue?.pending_count ?? 0
+  const livePending = queue?.pending_live_count ?? null
+  const backlogPending = queue?.pending_backlog_count ?? null
   const reviewing = queue?.reviewing_count ?? 0
   const publishing = (queue?.publication_queued_count ?? 0) + (queue?.publication_running_count ?? 0)
   const preview = queue?.preview ?? []
   const lastStage = queue?.last_activity_stage ? STAGE_LABELS[queue.last_activity_stage] : null
   const activeWork = pending + reviewing + publishing
+  const generationJobs = queue?.generation?.jobs ?? []
+  const generationActive = generationJobs.length > 0
 
   return (
     <div className="queue-overlay" onClick={closeQueue}>
@@ -70,6 +119,9 @@ export function QueuePanel() {
           <div className="queue-summary-count">
             <b>{pending}</b>
             <small>awaiting review</small>
+            {livePending !== null && backlogPending !== null && backlogPending > 0 && (
+              <small className="queue-backlog-note">{livePending} live · {backlogPending} frozen backlog</small>
+            )}
             {(reviewing > 0 || publishing > 0) && <small>{reviewing} reviewing · {publishing} publishing</small>}
           </div>
           <div className="queue-summary-meta">
@@ -84,6 +136,56 @@ export function QueuePanel() {
             </div>
           </div>
         </div>
+
+        {generationActive && (
+          <div className="queue-generation">
+            <div className="queue-generation-head">
+              <span className="eyebrow">AUDIO GENERATION</span>
+              <small>{generationJobs.length} job{generationJobs.length === 1 ? '' : 's'} in pipeline</small>
+            </div>
+            {generationJobs.map((job) => {
+              const waitingOn = genWaitingOn(job)
+              const stepIndex = GEN_STAGE_ORDER.indexOf(job.stage)
+              return (
+                <div key={job.id} className={`queue-gen-job queue-gen-job--${job.status}`}>
+                  <div className="queue-gen-job__top">
+                    <strong>{job.requested_minutes}-min briefing</strong>
+                    <small>{genStageLabel(job)}</small>
+                  </div>
+                  {job.progress_total > 0 && (
+                    <div className="queue-gen-job__progress" role="progressbar"
+                      aria-valuemin="0" aria-valuemax={job.progress_total} aria-valuenow={job.progress_current || 0}>
+                  <span style={{ width: `${Math.min(100, Math.round(((job.progress_current || 0) / job.progress_total) * 100))}%` }} />
+                </div>
+                  )}
+                  {waitingOn && (
+                    <small className="queue-gen-job__waiting">waiting on: {waitingOn}</small>
+                  )}
+                  <div className="queue-gen-job__meta">
+                    {job.ingest_run_id && <small>news run #{job.ingest_run_id}</small>}
+                    <small>queued {timeAgo(job.requested_at)}</small>
+                    {job.retry_count > 0 && <small>retry #{job.retry_count}</small>}
+                    {job.route && <small>route: {job.route}</small>}
+                    {job.next_attempt_at && <small>next attempt {timeAgo(job.next_attempt_at)}</small>}
+                  </div>
+                  {stepIndex >= 0 && (
+                    <ol className="queue-gen-job__steps">
+                      {GEN_STAGE_ORDER.map((stage, i) => (
+                        <li key={stage} aria-current={stage === job.stage ? 'step' : undefined}
+                          className={i < stepIndex ? 'done' : i === stepIndex ? 'now' : ''}>
+                          {GEN_STAGE_LABELS[stage]}
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
+              )
+            })}
+            <div className="queue-note">
+              A 15–30 min briefing first refreshes news, waits for model review of that run's signals, publishes the approved stories, then writes the script and generates audio chunk by chunk.
+            </div>
+          </div>
+        )}
 
         {queue?.moderation && (
           <div className="queue-moderation">
