@@ -13,7 +13,7 @@ from typing import Any
 
 from django.db.utils import OperationalError
 
-from brain.client import BrainClient
+from brain.client import BrainClient, BrainError
 
 # These are safe only when explicitly selected by the existing retry workflow.
 # They never change credentials, Compose, production, or execute arbitrary shell.
@@ -66,6 +66,14 @@ def classify_job_error(exc: Exception, stage: str = "") -> JobFailure:
         return JobFailure("SSH_AUTH_FAILED", message, stage, False, ("probe_routes",), {})
     if "wake" in lowered or "wol" in lowered:
         return JobFailure("WOL_FAILED", message, stage, True, ("probe_routes", "retry_stage"), {})
+    if isinstance(exc, BrainError) or "hermes-brain" in lowered or "all brain routes unavailable" in lowered:
+        # The brain bridge exhausted every provider route (hermes-codex,
+        # ollama-cloud, openrouter) or could not be reached. This is an
+        # upstream availability problem, not a content defect: park the job
+        # in the retry queue instead of failing it permanently.
+        if "429" in lowered or "rate limited" in lowered:
+            return JobFailure("BRAIN_RATE_LIMITED", message, stage, True, ("retry_stage",), {})
+        return JobFailure("BRAIN_UNAVAILABLE", message, stage, True, ("retry_stage",), {})
     if "moderation dispatch failed" in lowered:
         return JobFailure("MODERATION_DISPATCH_FAILED", message, stage, True, ("retry_stage",), {})
     if "moderation timed out" in lowered:

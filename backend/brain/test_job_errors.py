@@ -10,6 +10,7 @@ from brain.job_errors import (
     diagnose_job_error,
     sanitize_error_details,
 )
+from brain.client import BrainError
 from brain.models import BriefingJob
 
 
@@ -93,6 +94,47 @@ class DatabaseContentionClassificationTests(TestCase):
         failure = classify_job_error(RuntimeError('boom'), stage='composing')
         self.assertEqual(failure.code, 'GENERATION_FAILED')
         self.assertFalse(failure.retryable)
+
+
+class BrainUnavailableClassificationTests(TestCase):
+    def test_brain_503_is_retryable_with_retry_stage(self):
+        failure = classify_job_error(
+            BrainError('503 Server Error: Service Unavailable for url: https://192.168.1.3/hermes-brain/v1/chat/completions (attempt 1)'),
+            stage='composing',
+        )
+        self.assertEqual(failure.code, 'BRAIN_UNAVAILABLE')
+        self.assertTrue(failure.retryable)
+        self.assertIn('retry_stage', failure.available_actions)
+
+    def test_brain_502_and_504_are_retryable(self):
+        for status_text in ('502 Bad Gateway', '504 Gateway Timeout'):
+            failure = classify_job_error(
+                BrainError(f'{status_text} for url: https://192.168.1.3/hermes-brain/v1/chat/completions (attempt 1)'),
+                stage='composing',
+            )
+            self.assertEqual(failure.code, 'BRAIN_UNAVAILABLE', status_text)
+            self.assertTrue(failure.retryable, status_text)
+
+    def test_brain_rate_limit_429_is_retryable(self):
+        failure = classify_job_error(
+            BrainError('429 Client Error: Too Many Requests for url: https://192.168.1.3/hermes-brain/v1/chat/completions'),
+            stage='composing',
+        )
+        self.assertEqual(failure.code, 'BRAIN_RATE_LIMITED')
+        self.assertTrue(failure.retryable)
+
+    def test_brain_connection_errors_are_retryable(self):
+        for message in (
+            'HTTPSConnectionPool(host=192.168.1.3, port=443): Max retries exceeded with url: /hermes-brain/v1/chat/completions',
+            'all brain routes unavailable',
+        ):
+            failure = classify_job_error(Exception(message), stage='composing')
+            self.assertEqual(failure.code, 'BRAIN_UNAVAILABLE', message)
+            self.assertTrue(failure.retryable, message)
+
+    def test_unrelated_5xx_text_is_not_misclassified_as_brain_error(self):
+        failure = classify_job_error(Exception('500 Server Error from some other upstream'), stage='tts_generating')
+        self.assertNotEqual(failure.code, 'BRAIN_UNAVAILABLE')
 
 
 class UpstreamContentFailureTests(TestCase):
