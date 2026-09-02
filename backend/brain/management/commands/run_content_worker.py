@@ -41,7 +41,14 @@ class Command(BaseCommand):
         worker_id = f"content-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
         while True:
             _touch_heartbeat()
-            result = run_once(worker_id)
+            try:
+                result = run_once(worker_id)
+            except Exception as exc:  # transient DB locks must not kill the worker
+                self.stderr.write(f"content worker iteration failed: {exc}")
+                if once:
+                    return
+                time.sleep(poll_seconds)
+                continue
             if result:
                 self.stdout.write(result)
                 if once:
