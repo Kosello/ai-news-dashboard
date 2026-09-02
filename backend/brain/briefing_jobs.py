@@ -34,6 +34,9 @@ ACTIVE_STATUSES = (
 LEASE_NAME = "daily-briefing"
 LEASE_DURATION = timedelta(minutes=20)
 DEFAULT_STALE_AFTER = timedelta(minutes=25)
+# A manual resume may only act once no worker has reported progress for this
+# long; a live generation (fresh heartbeat) must never be disturbed.
+STALE_HEARTBEAT_AFTER = timedelta(minutes=12)
 DEFAULT_WORKER_ID = f"inline-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
 CONTENT_WAIT_TIMEOUT = timedelta(minutes=30)
 WAIT_RETRY_DELAY = timedelta(seconds=15)
@@ -365,6 +368,50 @@ def recover_stale_jobs(stale_after: timedelta = DEFAULT_STALE_AFTER) -> int:
 
 
 @_retry_sqlite_locks
+@_retry_sqlite_locks
+def resume_stalled_job(job_id) -> BriefingJob:
+    """Return a stalled running job to the retry queue for an immediate reclaim.
+
+    Guarded user action: refuses while the job heartbeat is fresh, so a live
+    generation can never be disturbed.  Completed audio chunks are preserved
+    and reused by the worker that reclaims the job.
+    """
+    with transaction.atomic():
+        job = BriefingJob.objects.select_for_update().get(pk=job_id)
+        if job.status in BriefingJob.TERMINAL_STATUSES:
+            raise ValueError("Finished briefing jobs cannot be resumed")
+        if job.status == BriefingJob.Status.FAILED:
+            raise ValueError("Failed briefing jobs use the retry action instead")
+        if job.status == BriefingJob.Status.RUNNING:
+            heartbeat = job.heartbeat_at or job.started_at
+            if heartbeat and heartbeat > timezone.now() - STALE_HEARTBEAT_AFTER:
+                raise ValueError("Generation in progress; the job is not stalled")
+            job.status = BriefingJob.Status.RETRYING
+            job.stage = BriefingJob.Stage.QUEUED
+            job.started_at = None
+            job.heartbeat_at = None
+            job.worker_id = ""
+            job.completed_at = None
+            job.next_attempt_at = None
+            job.retryable = True
+            job.save(update_fields=[
+                "status", "stage", "started_at", "heartbeat_at", "worker_id",
+                "completed_at", "next_attempt_at", "retryable",
+            ])
+            _append_job_event_locked(
+                job, "resume_requested", "Stalled job resumed by user",
+            )
+            return job
+        # QUEUED/RETRYING: at most skip the retry backoff so work starts now.
+        if job.next_attempt_at:
+            job.next_attempt_at = None
+            job.save(update_fields=["next_attempt_at"])
+            _append_job_event_locked(
+                job, "resume_requested", "Retry backoff skipped by user",
+            )
+        return job
+
+
 def claim_next_job(worker_id: str | None = None) -> BriefingJob | None:
     """Claim the FIFO job only while this worker owns the global lease."""
     worker_id = worker_id or DEFAULT_WORKER_ID
@@ -390,8 +437,15 @@ def claim_next_job(worker_id: str | None = None) -> BriefingJob | None:
         candidate.heartbeat_at = now
         candidate.worker_id = worker_id
         candidate.completed_at = None
+        # A claimed job is being worked on again: stale error labels from a
+        # previous attempt (e.g. an old 'database is locked') must not keep
+        # showing in the UI while generation progresses.
+        candidate.error_code = ""
+        candidate.error_message = ""
+        candidate.error_details = {}
         candidate.save(update_fields=[
             "status", "started_at", "heartbeat_at", "worker_id", "completed_at",
+            "error_code", "error_message", "error_details",
         ])
         _append_job_event_locked(candidate, "claimed", "Job claimed by briefing worker")
         return candidate
@@ -434,12 +488,20 @@ def summary_payload(summary) -> dict[str, Any] | None:
     }
 
 
+def briefing_length_label(minutes: int) -> str:
+    """Human length name for a briefing size (2/5/15/30 minutes)."""
+    from brain.voice import BRIEFING_PROFILES
+    profile = BRIEFING_PROFILES.get(int(minutes))
+    return profile["label"] if profile else "Daily"
+
+
 def serialize_job(job: BriefingJob) -> dict[str, Any]:
     """Stable API contract consumed by the briefing queue UI."""
     return {
         "id": str(job.pk),
         "kind": job.kind,
         "requested_minutes": job.requested_minutes,
+        "length_label": briefing_length_label(job.requested_minutes),
         "refresh": job.refresh,
         "status": job.status,
         "stage": job.stage,

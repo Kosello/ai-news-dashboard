@@ -26,6 +26,8 @@ const STATE_LABELS = {
   moderated: 'Moderated',
 }
 
+const LENGTH_NAMES = { 2: 'Short', 5: 'Medium', 15: 'Long', 30: 'Very long' }
+
 const GEN_STAGE_LABELS = {
   queued: 'Waiting in queue',
   refreshing: 'Refreshing news feeds',
@@ -49,6 +51,12 @@ function genStageLabel(job) {
     return `Generating audio · chunk ${job.progress_current || 0} of ${job.progress_total}`
   }
   return GEN_STAGE_LABELS[job.stage] || job.stage || 'Preparing'
+}
+
+function heartbeatIsStale(job) {
+  if (!job.heartbeat_at) return true
+  const ageMs = Date.now() - new Date(job.heartbeat_at).getTime()
+  return Number.isFinite(ageMs) && ageMs > 12 * 60 * 1000
 }
 
 function genWaitingOn(job) {
@@ -105,6 +113,7 @@ export function QueuePanel() {
   const lastStage = queue?.last_activity_stage ? STAGE_LABELS[queue.last_activity_stage] : null
   const activeWork = pending + reviewing + publishing
   const generationJobs = queue?.generation?.jobs ?? []
+  const resumeGeneration = useStore((s) => s.resumeGeneration)
   const generationActive = generationJobs.length > 0
 
   return (
@@ -144,14 +153,24 @@ export function QueuePanel() {
               <small>{generationJobs.length} job{generationJobs.length === 1 ? '' : 's'} in pipeline</small>
             </div>
             {generationJobs.map((job) => {
+              const onJobResume = () => resumeGeneration(job.id)
               const waitingOn = genWaitingOn(job)
               const stepIndex = GEN_STAGE_ORDER.indexOf(job.stage)
               return (
                 <div key={job.id} className={`queue-gen-job queue-gen-job--${job.status}`}>
                   <div className="queue-gen-job__top">
-                    <strong>{job.requested_minutes}-min briefing</strong>
+                    <strong>{job.length_label || LENGTH_NAMES[job.requested_minutes] || 'Briefing'}</strong>
                     <small>{genStageLabel(job)}</small>
                   </div>
+                  {(job.status === 'running' && heartbeatIsStale(job)) && (
+                    <button
+                      type="button"
+                      className="queue-gen-job__resume"
+                      onClick={() => onJobResume()}
+                    >
+                      Resume stalled job
+                    </button>
+                  )}
                   {job.progress_total > 0 && (
                     <div className="queue-gen-job__progress" role="progressbar"
                       aria-valuemin="0" aria-valuemax={job.progress_total} aria-valuenow={job.progress_current || 0}>

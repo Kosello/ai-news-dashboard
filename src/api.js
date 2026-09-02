@@ -135,6 +135,10 @@ export function retryBriefingJob(id) {
   return request(`/briefing-jobs/${id}/retry/`, { method: 'POST' })
 }
 
+export function resumeBriefingJob(id) {
+  return request(`/briefing-jobs/${id}/resume/`, { method: 'POST' })
+}
+
 export function cancelBriefingJob(id) {
   return request(`/briefing-jobs/${id}/cancel/`, { method: 'POST' })
 }

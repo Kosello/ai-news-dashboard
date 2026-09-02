@@ -36,6 +36,8 @@ function routeLabel(route) {
   return 'Selecting route'
 }
 
+const LENGTH_NAMES = { 2: 'Short', 5: 'Medium', 15: 'Long', 30: 'Very long' }
+
 export function briefingJobView(job) {
   if (!job) return null
   const current = Math.max(0, Number(job.progress_current) || 0)
@@ -47,7 +49,11 @@ export function briefingJobView(job) {
     active: isActiveBriefingJob(job),
     failed: job.status === 'failed',
     completed: job.status === 'completed',
-    title: `Around ${Number(job.requested_minutes) || 15} min briefing`,
+    title: job.length_label
+      ? `${job.length_label} briefing`
+      : LENGTH_NAMES[Number(job.requested_minutes) || 15]
+        ? `${LENGTH_NAMES[Number(job.requested_minutes) || 15]} briefing`
+        : 'Daily briefing',
     statusLabel: statusLabel(job),
     progressPercent,
     routeLabel: routeLabel(job.route),

@@ -15,6 +15,7 @@ import {
   generateDailyVoice,
   generateStoryVoice,
   resolveBriefingJob,
+  resumeBriefingJob,
   retryBriefingJob,
   saveSettings,
   scanTts,
@@ -325,6 +326,18 @@ export const useStore = create((set, get) => ({
     try {
       const job = await retryBriefingJob(id)
       set({ activeBriefingJob: job, voiceGenerating: true, voiceError: null })
+      await get().loadBriefingJobs()
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  resumeGeneration: async (id) => {
+    try {
+      const job = await resumeBriefingJob(id)
+      set({ voiceError: null })
       await get().loadBriefingJobs()
       return job
     } catch (error) {

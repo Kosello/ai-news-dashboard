@@ -743,6 +743,25 @@ def briefing_job_retry_view(request, job_id):
 
 
 @api_view(['POST'])
+def briefing_job_resume_view(request, job_id):
+    """Guarded resume for a stalled running job (user queue action).
+
+    Refuses while the job heartbeat is fresh, so pressing the button can never
+    disturb a live generation.  Completed audio chunks are preserved and reused
+    when the worker reclaims the job.
+    """
+    from brain.briefing_jobs import resume_stalled_job, serialize_job
+    job = _briefing_job_or_404(job_id)
+    if not job:
+        return Response({'detail': 'Not found.'}, status=404)
+    try:
+        job = resume_stalled_job(job.pk)
+    except ValueError as exc:
+        return Response({'detail': str(exc)}, status=409)
+    return Response(serialize_job(job))
+
+
+@api_view(['POST'])
 def briefing_job_cancel_view(request, job_id):
     from brain.briefing_jobs import cancel_job, serialize_job
     job = _briefing_job_or_404(job_id)

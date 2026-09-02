@@ -34,10 +34,10 @@ DAILY_FALLBACK_HOURS = 48
 STORY_MAX_CHARS = 1200
 
 BRIEFING_PROFILES = {
-    2: {'label': 'Around 2 min', 'min_words': 180, 'max_words': 260, 'story_limit': 3},
-    5: {'label': 'Around 5 min', 'min_words': 450, 'max_words': 650, 'story_limit': 6},
-    15: {'label': 'Around 15 min', 'min_words': 1200, 'max_words': 1700, 'story_limit': 10},
-    30: {'label': 'Around 30 min', 'min_words': 2500, 'max_words': 3300, 'story_limit': 16},
+    2: {'label': 'Short', 'min_words': 180, 'max_words': 260, 'story_limit': 3},
+    5: {'label': 'Medium', 'min_words': 450, 'max_words': 650, 'story_limit': 6},
+    15: {'label': 'Long', 'min_words': 1200, 'max_words': 1700, 'story_limit': 10},
+    30: {'label': 'Very long', 'min_words': 2500, 'max_words': 3300, 'story_limit': 16},
 }
 DENSE_FEED_THRESHOLD = 10
 
@@ -233,7 +233,7 @@ def generate_daily_summary(brain=None, model=DAILY_MODEL, minutes=15):
     script, stories = compose_daily_script(brain, minutes=minutes)
     summary = VoiceSummary.objects.create(
         kind=VoiceSummary.Kind.DAILY,
-        title=f'Briefing · around {int(minutes)} min · {timezone.localdate().isoformat()}',
+        title=f'Briefing · {BRIEFING_PROFILES.get(int(minutes), BRIEFING_PROFILES[15])["label"]} · {timezone.localdate().isoformat()}',
         script=script,
         story_ids=[s.pk for s in stories],
     )

@@ -8,7 +8,7 @@ test('briefingJobView exposes selected length, stage and bounded progress', () =
     progress_current: 8, progress_total: 31, route: 'jetson', queue_position: 0,
   }), {
     id: 'abc', active: true, failed: false, completed: false,
-    title: 'Around 30 min briefing', statusLabel: 'Generating audio · chunk 8 of 31',
+    title: 'Very long briefing', statusLabel: 'Generating audio · chunk 8 of 31',
     progressPercent: 26, routeLabel: 'NVIDIA Jetson', queuePosition: 0,
     canRetry: false, canCancel: true, canResolve: false,
     error: null, diagnosis: null,
