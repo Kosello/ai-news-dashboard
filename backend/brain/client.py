@@ -80,7 +80,7 @@ class BrainClient:
             'Content-Type': 'application/json',
         }
 
-    def chat(self, messages, max_tokens=None, temperature=0.2, reasoning_effort='max', retries=3, backoff=2.0):
+    def chat(self, messages, max_tokens=None, temperature=0.2, reasoning_effort='max', retries=3, backoff=2.0, target_words=None):
         """Send a chat completion with retry/backoff. Returns the content string."""
         if not self.api_key:
             raise BrainError('No brain bridge credential found (BRAIN_API_KEY or ~/.hermes/pi-hermes-bridge.env)')
@@ -93,6 +93,7 @@ class BrainClient:
             'reasoning_effort': reasoning_effort,
             'response_format': {'type': 'json_object'},
             'brain_route_plan': self.route_plan,
+            'target_words': target_words,
         }
 
         last_error = None
@@ -142,7 +143,7 @@ class BrainClient:
                 return f"field {field!r} has wrong type: expected {expected_type.__name__}, got {type(value).__name__}"
         return None
 
-    def chat_json(self, system, user, max_tokens=None, stage='classify', story=None, signal=None, reasoning_effort='max', schema=None):
+    def chat_json(self, system, user, max_tokens=None, stage='classify', story=None, signal=None, reasoning_effort='max', schema=None, target_words=None):
         """Chat completion that must return a JSON object. Parses and validates.
 
         The model emits a `reasoning` field that consumes part of the token
@@ -163,6 +164,7 @@ class BrainClient:
                 ],
                 max_tokens=max_tokens,
                 reasoning_effort=reasoning_effort,
+                target_words=target_words,
             )
             parsed = self._parse_json(content)
             schema_error = self._validate_schema(parsed, schema)
@@ -188,6 +190,7 @@ class BrainClient:
                 max_tokens=max_tokens,
                 temperature=0.0,
                 reasoning_effort=reasoning_effort,
+                target_words=target_words,
             )
             parsed = self._parse_json(content)
             schema_error = self._validate_schema(parsed, schema)

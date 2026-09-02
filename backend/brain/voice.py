@@ -85,7 +85,7 @@ def _story_lines(stories):
     return '\n'.join(lines)
 
 
-def _compose(brain, system, user, max_tokens, stage, story=None):
+def _compose(brain, system, user, max_tokens, stage, story=None, target_words=None):
     """One brain call for a spoken script. Returns the script string."""
     result = brain.chat_json(
         system,
@@ -95,6 +95,7 @@ def _compose(brain, system, user, max_tokens, stage, story=None):
         story=story,
         reasoning_effort='medium',
         schema={'script': str},
+        target_words=target_words,
     )
     script = (result.get('script') or '').strip()
     if not script:
@@ -188,6 +189,7 @@ def compose_daily_script(brain=None, minutes=15):
         _daily_user(minutes).format(stories=_story_lines(stories)),
         max_tokens=max(1200, profile['max_words'] * 2),
         stage='voice_daily',
+        target_words=profile['max_words'],
     )
     if len(script) > DAILY_MAX_CHARS:
         script = script[:DAILY_MAX_CHARS]
