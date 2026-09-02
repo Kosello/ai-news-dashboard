@@ -11,13 +11,10 @@ export function OptionsPanel() {
   const toggleYoutubeSearch = () => updateSettings({ youtube_search_enabled: !settings.youtube_search_enabled })
   const saveBlacklist = () => updateSettings({ source_blacklist: blacklistInput })
 
-  const manualHost = (settings.manual_briefing_tts_host || 'pc').toLowerCase()
-  const setManualHost = (host) => updateSettings({ manual_briefing_tts_host: host })
-  const hostOptions = [
-    { value: 'pc', label: 'PC', hint: 'RTX 3090 (Ella 1.7B) — fastest' },
-    { value: 'jetson', label: 'Jetson', hint: 'Quiet 3–6am window' },
-    { value: 'auto', label: 'Auto', hint: 'Let the pipeline decide' },
-  ]
+  const tts = settings.tts || { primary: null, fallbacks: [], providers: [] }
+  const ttsProviders = tts.providers || []
+  const ttsPrimary = tts.primary?.key || 'kokoro'
+  const setTtsPrimary = (key) => updateSettings({ tts: { primary: key, fallbacks: (tts.fallbacks || []).map((f) => f.key) } })
 
   return (
     <div className="options-overlay" onClick={closeSettings}>
@@ -50,17 +47,17 @@ export function OptionsPanel() {
 
           <div className="option-row">
             <div className="option-copy">
-              <strong>Manual briefing voice host</strong>
-              <small>Manual briefings use this host. Nightly 3am briefings always use the Jetson window.</small>
+              <strong>Voice provider</strong>
+              <small>Which TTS engine generates audio. Kokoro is small, fast, and runs on the PC. You can add your own local SSH model or an HTTP endpoint like ElevenLabs.</small>
             </div>
             <div className="host-options">
-              {hostOptions.map((opt) => (
+              {ttsProviders.map((opt) => (
                 <button
-                  key={opt.value}
+                  key={opt.key}
                   type="button"
-                  title={opt.hint}
-                  className={`host-option ${manualHost === opt.value ? 'on' : ''}`}
-                  onClick={() => setManualHost(opt.value)}
+                  title={opt.label}
+                  className={`host-option ${ttsPrimary === opt.key ? 'on' : ''}`}
+                  onClick={() => setTtsPrimary(opt.key)}
                 >
                   {opt.label}
                 </button>

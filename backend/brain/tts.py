@@ -208,6 +208,15 @@ def tts_available() -> bool:
     return bool(JETSON_HOST and JETSON_HARNESS) or HELPER.is_file() or bool(PI_CONTROL_TOKEN) or bool(PC_PROFILES)
 
 
+def _provider_plan_available() -> bool:
+    """Whether the pluggable TTS provider table has any enabled providers."""
+    try:
+        from brain.models import TTSProvider
+        return TTSProvider.objects.filter(enabled=True).exists()
+    except Exception:  # noqa: BLE001 - pre-migration startup
+        return False
+
+
 def _split_jetson_text(text: str, max_chars: int = JETSON_CHUNK_MAX_CHARS) -> list[str]:
     """Split a script into sentence-aligned chunks for the bounded Jetson engine."""
     if max_chars < 80:
@@ -751,6 +760,20 @@ def generate_speech(
             f'Unsupported TTS model {model!r}; '
             f'choose from: {", ".join(sorted(SUPPORTED_MODELS))}'
         )
+    # Pluggable provider routing: dispatch through the configured TTS provider
+    # plan (Kokoro, Ella PC/Jetson, or a user-added HTTP/local_ssh provider).
+    # Falls back to the legacy Ella path only when no providers are seeded
+    # (pre-migration safety).
+    try:
+        from brain.tts_routing import generate_with_providers
+        return generate_with_providers(text, output, timeout, seed=seed)
+    except TTSUnavailableError:
+        # If the provider plan is empty (no providers seeded), fall through to
+        # the legacy Ella routing below.
+        if not _provider_plan_available():
+            pass
+        else:
+            raise
     if model in PC_PROFILES:
         return _generate_profile_with_routing(text, output, model, timeout, seed=seed)
     if model in PC_MODELS:

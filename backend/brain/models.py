@@ -353,13 +353,40 @@ class CurationRouteOption(TimeStampedModel):
 
     class Provider(models.TextChoices):
         HERMES_CODEX = 'hermes-codex', 'Hermes / Codex'
+        OLLAMA_LOCAL = 'ollama-local', 'Ollama (local)'
         OLLAMA_CLOUD = 'ollama-cloud', 'Ollama Cloud'
+        OPENAI = 'openai', 'OpenAI'
+        ANTHROPIC = 'anthropic', 'Anthropic'
         OPENROUTER = 'openrouter', 'OpenRouter'
+        GOOGLE_GEMINI = 'google-gemini', 'Google Gemini'
+        DEEPSEEK = 'deepseek', 'DeepSeek'
+        XAI = 'xai', 'xAI / Grok'
+        MISTRAL = 'mistral', 'Mistral'
+        GROQ = 'groq', 'Groq'
+        TOGETHER = 'together', 'Together AI'
+        FIREWORKS = 'fireworks', 'Fireworks AI'
+        MINIMAX = 'minimax', 'MiniMax'
+        MINIMAX_CN = 'minimax-cn', 'MiniMax China'
+        MOONSHOT = 'moonshot', 'Kimi / Moonshot'
+        DASHSCOPE = 'dashscope', 'Alibaba / Qwen'
+        XIAOMI = 'xiaomi', 'Xiaomi MiMo'
+        ZAI = 'zai', 'Z.AI / GLM'
+
+    class Reasoning(models.TextChoices):
+        NONE = 'none', 'None'
+        MINIMAL = 'minimal', 'Minimal'
+        LOW = 'low', 'Low'
+        MEDIUM = 'medium', 'Medium'
+        HIGH = 'high', 'High'
+        XHIGH = 'xhigh', 'Very high'
+        MAX = 'max', 'Maximum'
+        ULTRA = 'ultra', 'Ultra'
 
     key = models.SlugField(max_length=64, unique=True)
     label = models.CharField(max_length=120)
     provider = models.CharField(max_length=32, choices=Provider.choices)
     model = models.CharField(max_length=128)
+    reasoning = models.CharField(max_length=16, choices=Reasoning.choices, default=Reasoning.MAX)
     enabled = models.BooleanField(default=True)
     built_in = models.BooleanField(default=False)
 
@@ -368,6 +395,45 @@ class CurationRouteOption(TimeStampedModel):
 
     def __str__(self):
         return f'{self.label} ({self.provider}/{self.model})'
+
+
+
+class TTSProvider(TimeStampedModel):
+    """A selectable TTS endpoint: a local SSH model or an HTTP API.
+
+    Mirrors CurationRouteOption: only non-secret metadata is stored here.
+    API keys live in server-side env/secret files and are referenced by
+    `key_env`, never stored in the DB or sent to the browser.
+    """
+
+    class Kind(models.TextChoices):
+        LOCAL_SSH = 'local_ssh', 'Local SSH model'
+        HTTP = 'http', 'HTTP API'
+
+    key = models.SlugField(max_length=64, unique=True)
+    label = models.CharField(max_length=120)
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    enabled = models.BooleanField(default=True)
+    built_in = models.BooleanField(default=False)
+
+    # local_ssh
+    host = models.CharField(max_length=255, blank=True, default='')
+    user = models.CharField(max_length=64, blank=True, default='')
+    ssh_key_path = models.CharField(max_length=512, blank=True, default='')
+    known_hosts = models.CharField(max_length=512, blank=True, default='')
+    model_name = models.CharField(max_length=128, blank=True, default='')
+    voice = models.CharField(max_length=64, blank=True, default='')
+    remote_command = models.TextField(blank=True, default='')
+
+    # http
+    base_url = models.CharField(max_length=512, blank=True, default='')
+    key_env = models.CharField(max_length=64, blank=True, default='')
+
+    class Meta:
+        ordering = ['label', 'key']
+
+    def __str__(self):
+        return f'{self.label} ({self.kind})'
 
 
 class Interest(TimeStampedModel):

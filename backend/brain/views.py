@@ -14,8 +14,11 @@ from brain.routing import (
     get_curation_settings,
     make_route_key,
     save_curation_selection,
-    validate_model_id,
+    validate_reasoning_level,
+    validate_route_model,
 )
+from brain.provider_catalog import ProviderCatalogError, get_provider_catalog
+from brain.tts_routing import get_tts_settings, handle_tts_provider, save_tts_selection
 from brain.serializers import StoryDetailSerializer, StoryListSerializer
 from ingest.pipeline import personal_signal_score, run_ingest
 
@@ -116,6 +119,7 @@ def _settings_payload():
         'youtube_search_results_per_query': _read_bounded_setting('youtube_search_results_per_query', 5, 1, 10),
         'source_blacklist': Setting.get('source_blacklist', ''),
         'curation': get_curation_settings(),
+        'tts': get_tts_settings(),
         'signal_formula': {
             'formula': 'signal = importance × e^(−age / half_life)',
             'half_lives': {'slow': '96h (4d)', 'medium': '48h (2d)', 'fast': '24h (1d)', 'very_fast': '12h (12h)'},
@@ -140,6 +144,15 @@ def _read_bounded_setting(key, default, minimum, maximum):
     return max(minimum, min(maximum, value))
 
 
+@api_view(['GET'])
+def provider_models_view(request):
+    """Return provider/model metadata from the authenticated Pi bridge."""
+    try:
+        return Response(get_provider_catalog())
+    except ProviderCatalogError as exc:
+        return Response({'providers': [], 'detail': str(exc)}, status=503)
+
+
 def _handle_curation_option(data):
     """Create or update route metadata; credentials never enter this payload."""
     payload = data.get('curation_option') or {}
@@ -151,11 +164,12 @@ def _handle_curation_option(data):
     if action == 'create':
         label = str(payload.get('label') or '').strip()
         provider = str(payload.get('provider') or '').strip()
-        model = validate_model_id(payload.get('model'))
         if not label or len(label) > 120:
             raise ValueError('label must contain 1-120 characters')
         if provider not in provider_choices:
             raise ValueError(f'provider must be one of: {", ".join(provider_choices)}')
+        model = validate_route_model(provider, payload.get('model'))
+        reasoning = validate_reasoning_level(payload.get('reasoning'))
         key = str(payload.get('key') or make_route_key(label, model)).strip().lower()
         if not key or len(key) > 64 or not key.replace('-', '').isalnum() or not key[0].isalnum():
             raise ValueError('key must contain 1-64 lowercase letters, numbers, or hyphens')
@@ -166,6 +180,7 @@ def _handle_curation_option(data):
             label=label,
             provider=provider,
             model=model,
+            reasoning=reasoning,
             enabled=bool(payload.get('enabled', True)),
             built_in=False,
         )
@@ -190,7 +205,9 @@ def _handle_curation_option(data):
             raise ValueError(f'provider must be one of: {", ".join(provider_choices)}')
         option.provider = provider
     if 'model' in payload:
-        option.model = validate_model_id(payload.get('model'))
+        option.model = validate_route_model(option.provider, payload.get('model'))
+    if 'reasoning' in payload:
+        option.reasoning = validate_reasoning_level(payload.get('reasoning'))
     if action == 'toggle' or 'enabled' in payload:
         enabled = bool(payload.get('enabled'))
         if not enabled:
@@ -217,6 +234,13 @@ def settings_view(request):
             if not isinstance(curation, dict):
                 raise ValueError('curation must be an object')
             save_curation_selection(curation.get('primary'), curation.get('fallbacks', []))
+        if 'tts' in data:
+            tts = data['tts'] or {}
+            if not isinstance(tts, dict):
+                raise ValueError('tts must be an object')
+            save_tts_selection(tts.get('primary'), tts.get('fallbacks', []))
+        if 'tts_provider' in data:
+            handle_tts_provider(data['tts_provider'])
     except ValueError as exc:
         return Response({'detail': str(exc)}, status=400)
 

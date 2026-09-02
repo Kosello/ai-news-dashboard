@@ -68,6 +68,10 @@ export function fetchSettings() {
   return request('/settings/')
 }
 
+export function fetchProviderModels() {
+  return request('/providers/models/')
+}
+
 export function fetchQueue() {
   return request('/queue/')
 }
