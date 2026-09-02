@@ -139,6 +139,7 @@ def _provider_payload(provider: TTSProvider) -> dict[str, object]:
         'user': provider.user,
         'model_name': provider.model_name,
         'voice': provider.voice,
+        'voices': provider.voices or [],
         'key_env': provider.key_env,
         'has_key': bool(provider.key_env and os.environ.get(provider.key_env)),
     }

@@ -423,6 +423,7 @@ class TTSProvider(TimeStampedModel):
     known_hosts = models.CharField(max_length=512, blank=True, default='')
     model_name = models.CharField(max_length=128, blank=True, default='')
     voice = models.CharField(max_length=64, blank=True, default='')
+    voices = models.JSONField(default=list, blank=True)
     remote_command = models.TextField(blank=True, default='')
 
     # http

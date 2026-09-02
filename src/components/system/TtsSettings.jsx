@@ -2,6 +2,11 @@ import { useMemo, useState } from 'react'
 
 const EMPTY_FORM = { label: '', kind: 'local_ssh', host: '', user: '', model_name: '', voice: '', base_url: '', key_env: '' }
 
+function voiceLabel(voice) {
+  if (!voice) return ''
+  return typeof voice === 'string' ? voice : `${voice.name || voice.id}${voice.language ? ` (${voice.language})` : ''}`
+}
+
 export function TtsSettings({ settings, saving = false, error = null, onSave }) {
   const tts = settings?.tts
   const providers = useMemo(() => tts?.providers || [], [tts?.providers])
@@ -86,6 +91,19 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
     if (result) setEditing(null)
   }
 
+  const renderVoiceSelect = (provider, value, onChange) => {
+    const voices = provider?.voices || []
+    if (!voices.length) {
+      return <input value={value || ''} onChange={(event) => onChange(event.target.value)} aria-label="Voice" placeholder="voice id" />
+    }
+    return (
+      <select value={value || ''} onChange={(event) => onChange(event.target.value)} aria-label="Voice">
+        {!value && <option value="" disabled>Select a voice</option>}
+        {voices.map((v) => <option key={v.id} value={v.id}>{voiceLabel(v)}</option>)}
+      </select>
+    )
+  }
+
   if (!tts) {
     return <section className="settings-card"><p className="muted-copy">TTS provider settings are loading.</p></section>
   }
@@ -96,7 +114,7 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
         <div>
           <span className="eyebrow">Voice / TTS</span>
           <h2 id="tts-settings-title">Choose the voice engine</h2>
-          <p>Pick which model reads your briefings. Attach your own local SSH model or an HTTP endpoint like ElevenLabs. API keys stay on the server.</p>
+          <p>Pick which model reads your briefings, then choose a voice for it. Attach your own local SSH model or an HTTP endpoint like ElevenLabs. API keys stay on the server.</p>
         </div>
         <span className="settings-card__mark" aria-hidden="true">♪</span>
       </div>
@@ -105,8 +123,19 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
         <label className="settings-field">
           <span>Primary voice</span>
           <select value={selectedPrimary} onChange={(event) => setSelectedPrimary(event.target.value)}>
-            {enabledProviders.map((p) => <option key={p.key} value={p.key}>{p.label}{p.voice ? ` · ${p.voice}` : ''}</option>)}
+            {enabledProviders.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}
           </select>
+          {(() => {
+            const p = enabledProviders.find((item) => item.key === selectedPrimary)
+            if (!p) return null
+            const voices = p.voices || []
+            if (!voices.length) return null
+            return (
+              <select value={p.voice || ''} onChange={(event) => onSave({ tts_provider: { action: 'update', key: p.key, voice: event.target.value } })} aria-label="Primary voice">
+                {voices.map((v) => <option key={v.id} value={v.id}>{voiceLabel(v)}</option>)}
+              </select>
+            )
+          })()}
           {tts.primary && <small>{tts.primary.label} · applies to future briefings</small>}
         </label>
 
@@ -117,8 +146,17 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
               <div className="fallback-row" key={`${key}-${index}`}>
                 <span className="fallback-row__number">{index + 1}</span>
                 <select value={key} onChange={(event) => setSelectedFallbacks((current) => current.map((item, rowIndex) => rowIndex === index ? event.target.value : item))}>
-                  {fallbackChoices(index).map((p) => <option key={p.key} value={p.key}>{p.label}{p.voice ? ` · ${p.voice}` : ''}</option>)}
+                  {fallbackChoices(index).map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}
                 </select>
+                {(() => {
+                  const p = enabledProviders.find((item) => item.key === key)
+                  if (!p || !(p.voices || []).length) return null
+                  return (
+                    <select value={p.voice || ''} onChange={(event) => onSave({ tts_provider: { action: 'update', key: p.key, voice: event.target.value } })} aria-label="Fallback voice">
+                      {p.voices.map((v) => <option key={v.id} value={v.id}>{voiceLabel(v)}</option>)}
+                    </select>
+                  )
+                })()}
                 <button type="button" className="icon-action" onClick={() => moveFallback(index, -1)} disabled={index === 0} aria-label="Move fallback up">↑</button>
                 <button type="button" className="icon-action" onClick={() => moveFallback(index, 1)} disabled={index === selectedFallbacks.length - 1} aria-label="Move fallback down">↓</button>
                 <button type="button" className="icon-action" onClick={() => removeFallback(index)} aria-label="Remove fallback">×</button>
@@ -150,7 +188,7 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
                 <input value={editing.host} onChange={(event) => setEditing((current) => ({ ...current, host: event.target.value }))} aria-label="Host" placeholder="host" />
                 <input value={editing.user} onChange={(event) => setEditing((current) => ({ ...current, user: event.target.value }))} aria-label="User" placeholder="user" />
                 <input value={editing.model_name} onChange={(event) => setEditing((current) => ({ ...current, model_name: event.target.value }))} aria-label="Model name" placeholder="model" />
-                <input value={editing.voice} onChange={(event) => setEditing((current) => ({ ...current, voice: event.target.value }))} aria-label="Voice" placeholder="voice" />
+                {renderVoiceSelect(p, editing.voice, (voice) => setEditing((current) => ({ ...current, voice })))}
               </>
             ) : (
               <>
@@ -164,7 +202,7 @@ export function TtsSettings({ settings, saving = false, error = null, onSave }) 
           </form>
         ) : (
           <div className={`route-option ${p.enabled ? '' : 'route-option--disabled'}`} key={p.key}>
-            <div className="route-option__copy"><strong>{p.label}</strong><span>{p.kind === 'http' ? 'HTTP endpoint' : 'Local SSH'} · <code>{p.model_name}</code>{p.voice ? ` · voice: ${p.voice}` : ''}{p.key_env ? ` · key: ${p.key_env}` : ''}</span></div>
+            <div className="route-option__copy"><strong>{p.label}</strong><span>{p.kind === 'http' ? 'HTTP endpoint' : 'Local SSH'} · <code>{p.model_name}</code>{p.voice ? ` · voice: ${voiceLabel(p.voice)}` : ''}{p.key_env ? ` · key: ${p.key_env}` : ''}</span></div>
             <span className="route-option__state">{p.built_in ? 'Built-in' : p.enabled ? 'Enabled' : 'Disabled'}</span>
             <div className="route-option__actions"><button type="button" className="text-action" onClick={() => startEditing(p)}>Edit</button>{!p.built_in && <button type="button" className="text-action" onClick={() => onSave({ tts_provider: { action: 'toggle', key: p.key, enabled: !p.enabled } })}>{p.enabled ? 'Disable' : 'Enable'}</button>}</div>
           </div>
