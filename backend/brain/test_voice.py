@@ -150,9 +150,11 @@ class CustomComposeTests(TestCase):
     def test_compose_custom_script_returns_composed_script_for_given_stories(self):
         now = timezone.now()
         stories = [make_story(f'Custom story {index}', now - timedelta(hours=index + 1)) for index in range(3)]
-        with patch('brain.voice._compose', return_value='A custom spoken briefing script.') as compose:
+        script_text = ('This is a fully composed custom spoken briefing script that comfortably exceeds the minimum word floor for a real briefing covering several stories. '
+                       'It introduces the day, gives one useful paragraph per story, and closes with a short summary of the key takeaways for the listener.')
+        with patch('brain.voice._compose', return_value=script_text) as compose:
             script = compose_custom_script(stories)
-        self.assertEqual(script, 'A custom spoken briefing script.')
+        self.assertEqual(script, script_text)
         compose.assert_called_once()
         # The user prompt must include every given story in order.
         user = compose.call_args.args[2]
@@ -178,6 +180,25 @@ class CustomComposeTests(TestCase):
         with patch('brain.voice._compose', return_value=''):
             with self.assertRaises(BrainError):
                 compose_custom_script(stories)
+
+    def test_compose_custom_script_raises_below_minimum_word_floor(self):
+        from brain.client import BrainError
+        from brain.voice import CUSTOM_MIN_WORDS
+        now = timezone.now()
+        stories = [make_story('One story', now - timedelta(hours=1))]
+        stub = ' '.join(['word'] * (CUSTOM_MIN_WORDS - 1))
+        with patch('brain.voice._compose', return_value=stub):
+            with self.assertRaisesRegex(BrainError, 'too short'):
+                compose_custom_script(stories)
+
+    def test_compose_custom_script_accepts_script_at_minimum_word_floor(self):
+        from brain.voice import CUSTOM_MIN_WORDS
+        now = timezone.now()
+        stories = [make_story('One story', now - timedelta(hours=1))]
+        script_text = ' '.join(['word'] * CUSTOM_MIN_WORDS)
+        with patch('brain.voice._compose', return_value=script_text):
+            script = compose_custom_script(stories)
+        self.assertEqual(script, script_text)
 
 class PCPreferenceTests(TestCase):
     @patch('brain.tts.PI_CONTROL_TOKEN', 'configured')

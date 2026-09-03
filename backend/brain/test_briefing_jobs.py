@@ -337,6 +337,16 @@ class BriefingJobAPITests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_custom_post_rejects_non_list_story_ids(self):
+        response = self.client.post(
+            '/api/briefing-jobs/',
+            {'kind': 'custom', 'story_ids': '1,2,3'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('story_ids', response.data['detail'])
+        self.assertEqual(BriefingJob.objects.count(), 0)
+
     def test_cancel_retry_and_guarded_self_heal_transitions(self):
         active = BriefingJob.objects.create(idempotency_key='cancel-active')
         cancelled = self.client.post(f'/api/briefing-jobs/{active.pk}/cancel/', {}, format='json')
@@ -460,6 +470,23 @@ class CustomJobCreationTests(TestCase):
             create_or_reuse_custom_job([])
         with self.assertRaises(ValueError):
             create_or_reuse_custom_job(list(range(17)))
+
+    def test_create_custom_job_coerces_string_ids_and_dedupes(self):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        job, reused = create_or_reuse_custom_job(['3', '1', '1', '2', '3'])
+        self.assertFalse(reused)
+        # Stored ids are ints, deduped, preserving first-seen order.
+        self.assertEqual(job.selected_story_ids, [3, 1, 2])
+        # A duplicate-only request reuses the same job (same coerced set).
+        second, reused = create_or_reuse_custom_job(['1', '2', '3'])
+        self.assertTrue(reused)
+        self.assertEqual(second.pk, job.pk)
+        self.assertEqual(BriefingJob.objects.count(), 1)
+
+    def test_create_custom_job_rejects_non_integer_story_ids(self):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        with self.assertRaises(ValueError):
+            create_or_reuse_custom_job(['1', 'not-an-int'])
 
 
 class CustomJobPipelineTests(TestCase):

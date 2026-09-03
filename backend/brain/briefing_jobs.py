@@ -330,12 +330,16 @@ def create_or_reuse_custom_job(story_ids, refresh: bool = False) -> tuple[Briefi
     never refreshes the feed and never auto-selects stories: composition uses
     exactly the persisted ``selected_story_ids``.
     """
-    story_ids = list(story_ids or [])
+    # Coerce incoming ids to ints once and dedupe while preserving order, so
+    # string ids from the frontend (e.g. ["1","2","3"]) are stored as ints and
+    # match the int-keyed pipeline composition lookup. Non-integer values raise
+    # ValueError naturally from int().
+    story_ids = list(dict.fromkeys(int(sid) for sid in (story_ids or [])))
     if not story_ids:
         raise ValueError("story_ids must be a non-empty list")
     if len(story_ids) > 16:
         raise ValueError("story_ids must contain at most 16 stories")
-    sorted_ids = sorted(int(sid) for sid in story_ids)
+    sorted_ids = sorted(story_ids)
     key = hashlib.sha256(
         f"{BriefingJob.Kind.CUSTOM}:stories={sorted_ids}".encode("utf-8")
     ).hexdigest()

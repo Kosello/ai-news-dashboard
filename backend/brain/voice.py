@@ -33,6 +33,10 @@ DAILY_TARGET_MAX_WORDS = 420
 DAILY_FALLBACK_HOURS = 48
 STORY_MAX_CHARS = 1200
 CUSTOM_MAX_STORIES = 16
+# Floor for a custom briefing script. Custom briefings have no fixed length,
+# but a real one covering even a single story should be well over this; a
+# collapsed stub would fall far below it.
+CUSTOM_MIN_WORDS = 40
 
 BRIEFING_PROFILES = {
     2: {'label': 'Short', 'min_words': 180, 'max_words': 260, 'story_limit': 3},
@@ -259,6 +263,13 @@ def compose_custom_script(stories, brain=None, max_words=900):
     )
     if not script:
         raise BrainError('Brain returned an empty script')
+    # Guard against under-generation (regression: a custom briefing collapsed
+    # to a stub and was published as a short clip). Fail loudly below the floor.
+    if len(script.split()) < CUSTOM_MIN_WORDS:
+        raise BrainError(
+            f'Composed custom briefing script is too short: '
+            f'{len(script.split())} words < {CUSTOM_MIN_WORDS} minimum'
+        )
     if len(script) > DAILY_MAX_CHARS:
         script = script[:DAILY_MAX_CHARS]
     return script

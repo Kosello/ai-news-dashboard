@@ -697,7 +697,12 @@ def briefing_jobs_view(request):
     kind = data.get('kind', BriefingJob.Kind.DAILY)
     if kind == BriefingJob.Kind.CUSTOM:
         from brain.briefing_jobs import create_or_reuse_custom_job
-        story_ids = data.get('story_ids') or []
+        story_ids = data.get('story_ids')
+        if not isinstance(story_ids, list):
+            return Response(
+                {'detail': 'story_ids must be a list of story ids'},
+                status=400,
+            )
         try:
             job, reused = create_or_reuse_custom_job(story_ids)
         except ValueError as exc:
