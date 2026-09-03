@@ -74,10 +74,37 @@ DATABASES = {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': DATABASE_PATH,
         'OPTIONS': {
-            'timeout': 20,
+            'timeout': 60,
         },
     }
 }
+
+# --- SQLite concurrency hardening (NAS/FUSE) ---
+# The dev DB lives on a NAS FUSE mount. In rollback journal mode SQLite allows
+# only ONE writer at a time and a write takes an exclusive whole-file lock, so
+# concurrent workers (moderation/content/briefing) hit `database is locked` on
+# slow storage. WAL mode lets readers and a single writer proceed concurrently
+# and is far more tolerant of slow disks. We enable it on every new connection
+# (the journal mode is persistent in the DB file, but this guarantees it even
+# for a freshly created DB) and raise the per-connection busy timeout so a
+# transient writer does not instantly fail other connections.
+from django.db.backends.signals import connection_created  # noqa: E402
+
+
+def _sqlite_connection_created(sender, connection, **kwargs):
+    if connection.vendor != 'sqlite':
+        return
+    try:
+        cursor = connection.cursor()
+        cursor.execute('PRAGMA journal_mode=WAL;')
+        cursor.execute('PRAGMA busy_timeout=60000;')
+        cursor.execute('PRAGMA synchronous=NORMAL;')
+    except Exception:
+        # Never let a PRAGMA failure break app startup.
+        pass
+
+
+connection_created.connect(_sqlite_connection_created, dispatch_uid='sqlite_wal_hook')
 
 # Password validation
 AUTH_PASSWORD_VALIDATORS = [
