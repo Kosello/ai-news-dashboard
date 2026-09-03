@@ -5,8 +5,19 @@ const API_BASE = '/api'
 
 async function request(path, options) {
   const response = await fetch(`${API_BASE}${path}`, options)
-  if (!response.ok) throw new Error(`API ${response.status}: ${path}`)
-  return response.json()
+  let data = null
+  try {
+    data = await response.json()
+  } catch {
+    data = null
+  }
+  if (!response.ok) {
+    const error = new Error(data?.detail || `API ${response.status}: ${path}`)
+    error.status = response.status
+    error.data = data
+    throw error
+  }
+  return data
 }
 
 export function fetchStories(params = {}) {
@@ -14,6 +25,9 @@ export function fetchStories(params = {}) {
   if (params.category) query.set('category', params.category)
   if (params.q) query.set('q', params.q)
   if (params.trend?.length) query.set('trend', params.trend.join(','))
+  if (params.limit) query.set('limit', String(params.limit))
+  if (params.offset) query.set('offset', String(params.offset))
+  if (params.full) query.set('full', '1')
   const suffix = query.toString() ? `?${query}` : ''
   return request(`/stories/${suffix}`)
 }
@@ -32,6 +46,10 @@ export function sendFeedback(id, value) {
 
 export function findMore(id) {
   return request(`/stories/${id}/find_more/`, { method: 'POST' })
+}
+
+export function hunt(query = '') {
+  return request('/hunt/', { method: 'POST', body: JSON.stringify({ query }) })
 }
 
 export function fetchInterests() {
@@ -54,6 +72,10 @@ export function fetchSettings() {
   return request('/settings/')
 }
 
+export function fetchProviderModels() {
+  return request('/providers/models/')
+}
+
 export function fetchQueue() {
   return request('/queue/')
 }
@@ -63,6 +85,14 @@ export function fetchStream(since = null, limit = 50) {
   if (since) query.set('since', since)
   query.set('limit', limit)
   return request(`/stream/?${query}`)
+}
+
+export function scanTts() {
+  return request('/settings/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scan_tts: true }),
+  })
 }
 
 export function saveSettings(patch) {
@@ -77,14 +107,62 @@ export function triggerIngest() {
   return request('/ingest/run/', { method: 'POST' })
 }
 
+export function fetchIngestRun(id) {
+  return request(`/ingest-runs/${id}/`)
+}
+
 export function fetchVoice() {
   return request('/voice/')
 }
 
-export function generateDailyVoice() {
-  return request('/voice/', { method: 'POST' })
+export function generateDailyVoice(minutes = 15, refresh = true) {
+  return createBriefingJob(minutes, refresh)
+}
+
+export function fetchBriefingJobs() {
+  return request('/briefing-jobs/')
+}
+
+export function fetchBriefingJob(id) {
+  return request(`/briefing-jobs/${id}/`)
+}
+
+export function createBriefingJob(minutes = 15, refresh = true) {
+  return request('/briefing-jobs/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requested_minutes: minutes, minutes, refresh }),
+  })
+}
+
+export function retryBriefingJob(id) {
+  return request(`/briefing-jobs/${id}/retry/`, { method: 'POST' })
+}
+
+export function resumeBriefingJob(id) {
+  return request(`/briefing-jobs/${id}/resume/`, { method: 'POST' })
+}
+
+export function cancelBriefingJob(id) {
+  return request(`/briefing-jobs/${id}/cancel/`, { method: 'POST' })
+}
+
+export function resolveBriefingJob(id, action = 'self_heal') {
+  return request(`/briefing-jobs/${id}/resolve/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  })
 }
 
 export function generateStoryVoice(id) {
   return request(`/voice/story/${id}/`, { method: 'POST' })
+}
+
+export function generateCustomVoice(storyIds, deep = false) {
+  return request('/briefing-jobs/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'custom', story_ids: storyIds.map(String), refresh: false, deep_dive: deep }),
+  })
 }

@@ -46,29 +46,30 @@ The Vite dev server proxies `/api` → `127.0.0.1:8000` (see `../vite.config.js`
 
 - `GET /api/stories/?category=&q=&trend=` — feed, sorted by signal score
 - `GET /api/stories/<id>/` — drawer detail
-- `GET/POST /api/settings/` — moderation mode + source toggles
-- Admin: `/admin/` (Signal, Story, IngestRun, Setting)
+- `GET/POST /api/settings/` — moderation/source settings plus curation model and fallback routing
+- Curation settings manage non-secret provider/model options; credentials stay on the Pi
+- Admin: `/admin/` (Signal, Story, IngestRun, Setting, CurationRouteOption)
 
-## Moderation (Hermes — always on)
+## Moderation (single path)
 
-Every new signal is held as `pending`; Hermes reviews and approves/rejects:
+Every new signal is held as `pending` until the moderation pipeline decides
+it. Django owns all moderation state; the only external dependency is the
+tiny private classifier container (`moderation-service`, model
+`deepseek-v4-flash:0731`, reachable only on the internal `moderation-control`
+network):
 
-- `python manage.py pending_signals [--as-json]` — list the queue
-- `python manage.py moderate <id> approve|reject [--moderator NAME]` — decide
-- Cron job "AKS Hermes Moderation" (46238fa7c795) is **trigger-only** — it
-  has no schedule and no watchdog. It fires when an ingestion completes:
-  - The 3 ingest crons (06:00, 11:45, 18:00) run `aks-ingest.sh`, which
-    ingests then fires `hermes cron run 46238fa7c795` (fire-and-forget).
-  - The REFRESH button (`POST /api/ingest/run/`) does the same in a
-    background thread.
-- The job is pinned to `deepseek-v4-flash:0731` / `ollama-cloud` (drift-skip
-  guard would otherwise block it when the global config changes).
-- Batch limit: 10 signals per run, so each run completes in time and the
-  queue drains steadily.
+- `python manage.py pending_signals [--as-json]` — inspect the queue
+- `python manage.py moderate <id> approve|reject [--moderator NAME]` — manual operator decision
+- `python manage.py moderation_batch --inspect|--cancel|--requeue` — operator batch tools (write-gated, acked)
+- `python manage.py preview_moderation_batch <signal_id...> --environment development` — read-only dry-run of the exact canonical request
+- ingestion creates a `ModerationDispatch`; the content worker only tracks dispatch state (reads it for visibility), it never sends Hermes events
+- the moderation worker claims a batch with a fenced lease (epoch + expires_at), calls the classifier over HTTPS with a bearer token, validates the exact signal set, and commits the decision transactionally
+- `MODERATION_WRITES_ENABLED=0` gates all real moderation writes; enabling requires explicit operator approval
 
 ## Deep research
 
-Every story approved by Hermes gets a deep research pass:
+Every usable Story approved by Hermes gets a lower-priority deep research pass.
+Research does not block Story publication or briefing selection:
 
 1. **Fetch full content** — trafilatura extracts the full article text, or
    youtube-transcript-api fetches the video transcript (no API key needed).
@@ -133,10 +134,11 @@ workstation path by default, and the Jetson/PC model can be selected explicitly.
 1. **Fetch** — each source is isolated; one failure never kills the cycle.
 2. **Dedupe** — cheap local title-overlap check first (no token cost), then
    the brain classifies with existing-story context.
-3. **Moderate** — auto: brain publishes. hermes: held pending for cron.
-4. **Classify** — brain returns `{category, importance, decay, is_duplicate,
-   duplicate_of, title}` as JSON.
-5. **Summarize** — brain writes a 2-sentence brief per story.
+3. **Moderate** — auto publishes through the brain; hermes holds Signals
+   pending and dispatches a bounded review batch to Hermes.
+4. **Publish** — approved Signals enter a durable job for classification,
+   Story creation/attachment, and summary generation.
+5. **Research** — usable Stories enter a separate lower-priority enrichment job.
 6. **Rank** — `signal = importance × exp(-age / half_life)`.
 
 ## Thumbnails

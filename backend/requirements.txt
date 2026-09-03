@@ -8,3 +8,4 @@ youtube-transcript-api
 # Metadata-only YouTube discovery; pinned to the verified working release.
 yt-dlp==2026.07.04
 Pillow==12.3.0
+gunicorn==23.0.0

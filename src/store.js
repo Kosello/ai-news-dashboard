@@ -1,5 +1,10 @@
 import { create } from 'zustand'
+import { briefingJobOutcome } from './viewModels/briefingJob.js'
 import {
+  cancelBriefingJob,
+  fetchBriefingJob,
+  fetchBriefingJobs,
+  fetchIngestRun,
   fetchInterests,
   fetchQueue,
   fetchSettings,
@@ -7,17 +12,39 @@ import {
   fetchStream,
   fetchVoice,
   findMore,
+  generateCustomVoice,
   generateDailyVoice,
   generateStoryVoice,
+  hunt,
+  resolveBriefingJob,
+  resumeBriefingJob,
+  retryBriefingJob,
   saveSettings,
+  scanTts,
   sendFeedback,
   teachInterests,
   triggerIngest,
-} from './api'
+} from './api.js'
+
+// Poll a briefing job to completion. Returns the completed job, or throws on
+// failure. Shared by generateVoice and generateCustom so the poll + outcome
+// handling stays in one place.
+async function awaitBriefingJob(get, job) {
+  let completedJob = job
+  while (briefingJobOutcome(completedJob).state === 'pending') {
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    completedJob = await get().refreshBriefingJob(job.id)
+    if (!completedJob) throw new Error('The briefing job status could not be read.')
+  }
+  const outcome = briefingJobOutcome(completedJob)
+  if (outcome.state === 'failed') throw new Error(outcome.message)
+  return completedJob
+}
 
 export const useStore = create((set, get) => ({
   // Data
   stories: [],
+  totalStories: 0,
   loading: true,
   error: null,
 
@@ -28,10 +55,12 @@ export const useStore = create((set, get) => ({
     youtube_search_enabled: true,
     youtube_search_max_queries: 6,
     youtube_search_results_per_query: 5,
+    manual_briefing_tts_host: 'pc',
   },
   settingsOpen: false,
   settingsSaving: false,
   settingsError: null,
+  ttsScan: null,
 
   // Open story drawer
   focusedNodeId: null,
@@ -98,12 +127,19 @@ export const useStore = create((set, get) => ({
   viewMode: 'list',
   setViewMode: (mode) => set({ viewMode: mode }),
 
-  // Load stories from the brain API
+  // Load stories from the brain API (paginated envelope; full list for mindmap view)
   loadStories: async () => {
     set({ loading: true, error: null })
     try {
-      const stories = await fetchStories()
-      set({ stories, loading: false })
+      const state = get()
+      const full = state.viewMode === 'mindmap'
+      const resp = await fetchStories(full ? { full: 1 } : { limit: 150 })
+      const stories = Array.isArray(resp) ? resp : (resp.items || [])
+      set({
+        stories,
+        totalStories: Array.isArray(resp) ? stories.length : resp.total,
+        loading: false,
+      })
     } catch (error) {
       set({ error: String(error.message || error), loading: false })
     }
@@ -119,30 +155,61 @@ export const useStore = create((set, get) => ({
     }
   },
 
+  // Scan local TTS engines/voices on known hosts
+  scanTts: async () => {
+    set({ settingsSaving: true, settingsError: null })
+    try {
+      const result = await scanTts()
+      set({ settingsSaving: false, ttsScan: result?.scan || null })
+      return result?.scan || null
+    } catch (error) {
+      set({ settingsError: String(error.message || error), settingsSaving: false })
+      return null
+    }
+  },
+
   // Save settings (moderation mode, source toggles, blacklist)
   updateSettings: async (patch) => {
     set({ settingsSaving: true, settingsError: null })
     try {
       const settings = await saveSettings(patch)
       set({ settings, settingsSaving: false })
+      return settings
     } catch (error) {
       set({ settingsError: String(error.message || error), settingsSaving: false })
+      return null
     }
   },
 
-  // Refresh: trigger ingestion, wait, reload stories
+  // Refresh: trigger ingestion and follow its durable run state
   refreshing: false,
+  ingestRun: null,
   refresh: async () => {
-    set({ refreshing: true })
+    set({ refreshing: true, error: null })
     try {
-      await triggerIngest()
-      // Poll for fresh data after a short delay
-      setTimeout(async () => {
-        await get().loadStories()
-        set({ refreshing: false })
-      }, 5000)
+      const started = await triggerIngest()
+      set({ ingestRun: started })
+      const runId = started?.run_id
+      if (runId) {
+        for (let attempt = 0; attempt < 90; attempt += 1) {
+          const run = await fetchIngestRun(runId)
+          set({ ingestRun: run })
+          await get().loadQueue()
+          const workPending = (Number(run.pending) || 0)
+            + (Number(run.reviewing) || 0)
+            + (Number(run.publishing) || 0)
+          const dispatchPending = ['queued', 'sending', 'retrying'].includes(run.dispatch_status)
+          if (['done', 'failed'].includes(run.status) && workPending === 0 && !dispatchPending) break
+          await new Promise((resolve) => setTimeout(resolve, 2000))
+        }
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 5000))
+      }
+      await Promise.all([get().loadStories(), get().loadQueue()])
     } catch (error) {
-      set({ refreshing: false, error: String(error.message || error) })
+      set({ error: String(error.message || error) })
+    } finally {
+      set({ refreshing: false })
     }
   },
 
@@ -234,12 +301,117 @@ export const useStore = create((set, get) => ({
     }
   },
 
+  // Go hunting: search the web for interesting new AI things
+  hunting: false,
+  hunt: async (query = '') => {
+    set({ hunting: true, error: null })
+    try {
+      const result = await hunt(query)
+      await Promise.all([get().loadStories(), get().loadQueue()])
+      return result
+    } catch (error) {
+      set({ error: String(error.message || error) })
+      return null
+    } finally {
+      set({ hunting: false })
+    }
+  },
+
+  // ── Custom briefing basket ─────────────────────────────
+
+  basket: [], // ordered story ids selected for a custom briefing
+
+  toggleBasket: (id) => set((state) => {
+    const has = state.basket.includes(id)
+    return { basket: has ? state.basket.filter((item) => item !== id) : [...state.basket, id] }
+  }),
+
+  clearBasket: () => set({ basket: [] }),
+
   // ── Voice summaries ─────────────────────────────────────────
 
-  voice: null, // { daily, stories: {id: brief} }
+  voice: null, // completed playable audio only
   voiceLoading: false,
   voiceError: null,
   voiceGenerating: false,
+  briefingJobs: [],
+  activeBriefingJob: null,
+
+  loadBriefingJobs: async () => {
+    try {
+      const data = await fetchBriefingJobs()
+      const jobs = Array.isArray(data) ? data : (data?.jobs || data?.results || [])
+      const active = jobs.find((job) => ['queued', 'running', 'retrying'].includes(job.status)) || null
+      set({ briefingJobs: jobs, activeBriefingJob: active, voiceError: null })
+      return jobs
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  refreshBriefingJob: async (id) => {
+    try {
+      const job = await fetchBriefingJob(id)
+      set((state) => ({
+        activeBriefingJob: ['queued', 'running', 'retrying', 'failed'].includes(job.status) ? job : null,
+        briefingJobs: [job, ...state.briefingJobs.filter((item) => String(item.id) !== String(job.id))],
+        voiceError: job.status === 'failed' ? (job.error_message || 'Briefing generation failed.') : null,
+      }))
+      if (job.status === 'completed') await get().loadVoice()
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  retryBriefing: async (id) => {
+    try {
+      const job = await retryBriefingJob(id)
+      set({ activeBriefingJob: job, voiceGenerating: true, voiceError: null })
+      await get().loadBriefingJobs()
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  resumeGeneration: async (id) => {
+    try {
+      const job = await resumeBriefingJob(id)
+      set({ voiceError: null })
+      await get().loadBriefingJobs()
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  cancelBriefing: async (id) => {
+    try {
+      const job = await cancelBriefingJob(id)
+      set({ activeBriefingJob: null, voiceGenerating: false })
+      await get().loadBriefingJobs()
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
+
+  resolveBriefing: async (id, action = 'self_heal') => {
+    try {
+      const job = await resolveBriefingJob(id, action)
+      set({ activeBriefingJob: job, voiceGenerating: true, voiceError: null })
+      return job
+    } catch (error) {
+      set({ voiceError: String(error.message || error) })
+      return null
+    }
+  },
 
   loadVoice: async () => {
     try {
@@ -252,28 +424,60 @@ export const useStore = create((set, get) => ({
     }
   },
 
-  generateVoice: async (kind, id = null) => {
+  generateVoice: async (kind, id = null, options = {}) => {
     set({ voiceGenerating: true, voiceError: null })
     try {
+      let generated
       if (kind === 'daily') {
-        const daily = await generateDailyVoice()
+        generated = await generateDailyVoice(options.minutes || 15, options.refresh !== false)
         set((state) => ({
-          voice: { ...(state.voice || { stories: {} }), daily },
+          activeBriefingJob: generated,
+          briefingJobs: [generated, ...state.briefingJobs.filter((job) => String(job.id) !== String(generated.id))],
+          voiceGenerating: ['queued', 'running', 'retrying'].includes(generated.status),
         }))
+        await awaitBriefingJob(get, generated)
+        const latestVoice = get().voice || await get().loadVoice()
+        generated = latestVoice?.daily || null
+        if (!generated?.audio_url) throw new Error('The completed briefing did not include audio.')
+        set({ voiceGenerating: false })
       } else {
-        const brief = await generateStoryVoice(id)
+        generated = await generateStoryVoice(id)
         set((state) => ({
           voice: {
             ...(state.voice || { daily: null }),
-            stories: { ...(state.voice?.stories || {}), [id]: brief },
+            stories: { ...(state.voice?.stories || {}), [id]: generated },
           },
         }))
       }
-      set({ voiceGenerating: false })
-      return true
+      if (kind !== 'daily') set({ voiceGenerating: false })
+      return generated
     } catch (error) {
       set({ voiceError: String(error.message || error), voiceGenerating: false })
-      return false
+      return null
+    }
+  },
+
+  generateCustom: async (deep = false) => {
+    if (get().voiceGenerating) return null
+    const basket = get().basket
+    if (!basket.length) return null
+    set({ voiceGenerating: true, voiceError: null })
+    try {
+      const generated = await generateCustomVoice(basket, deep)
+      set((state) => ({
+        activeBriefingJob: generated,
+        briefingJobs: [generated, ...state.briefingJobs.filter((job) => String(job.id) !== String(generated.id))],
+        voiceGenerating: ['queued', 'running', 'retrying'].includes(generated.status),
+      }))
+      await awaitBriefingJob(get, generated)
+      const latestVoice = get().voice || await get().loadVoice()
+      const custom = latestVoice?.custom || null
+      if (!custom?.audio_url) throw new Error('The completed briefing did not include audio.')
+      set({ voiceGenerating: false })
+      return custom
+    } catch (error) {
+      set({ voiceError: String(error.message || error), voiceGenerating: false })
+      return null
     }
   },
 }))

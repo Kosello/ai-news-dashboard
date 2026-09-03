@@ -62,3 +62,52 @@ class BridgeClientTests(TestCase):
 
         self.assertEqual(result, {'ok': True})
         self.assertEqual(post.call_count, 2)
+
+    @override_settings(
+        BRAIN_BASE_URL='https://10.8.0.1/hermes-brain/v1',
+        BRAIN_API_KEY='bridge-token',
+        BRAIN_CA_CERT='/Users/kosello/.hermes/pi-caddy-root.crt',
+        BRAIN_MODEL='gpt-5.6-luna',
+        BRAIN_RETRIES=1,
+    )
+    @patch('brain.client.requests.post')
+    def test_chat_json_schema_validation_rejects_wrong_shape(self, post):
+        """A dict that parses but lacks required keys must be rejected."""
+        wrong_shape = Mock(status_code=200)
+        wrong_shape.json.return_value = {'choices': [{'message': {'content': '{"content": "oops"}'}}]}
+        correct = Mock(status_code=200)
+        correct.json.return_value = {'choices': [{'message': {'content': '{"script": "hello"}'}}]}
+        post.side_effect = [wrong_shape, correct]
+
+        result = BrainClient().chat_json(
+            'Return an object.', 'Return an object.',
+            max_tokens=100, stage='voice_daily',
+            schema={'script': str},
+        )
+
+        self.assertEqual(result, {'script': 'hello'})
+        self.assertEqual(post.call_count, 2)
+
+    @override_settings(
+        BRAIN_BASE_URL='https://10.8.0.1/hermes-brain/v1',
+        BRAIN_API_KEY='bridge-token',
+        BRAIN_CA_CERT='/Users/kosello/.hermes/pi-caddy-root.crt',
+        BRAIN_MODEL='gpt-5.6-luna',
+        BRAIN_RETRIES=1,
+    )
+    @patch('brain.client.requests.post')
+    def test_chat_json_schema_validation_raises_when_always_wrong(self, post):
+        """If both attempts fail schema validation, raise BrainError."""
+        wrong = Mock(status_code=200)
+        wrong.json.return_value = {'choices': [{'message': {'content': '{"content": "oops"}'}}]}
+        post.side_effect = [wrong, wrong]
+
+        from brain.client import BrainError
+        with self.assertRaises(BrainError):
+            BrainClient().chat_json(
+                'Return an object.', 'Return an object.',
+                max_tokens=100, stage='voice_daily',
+                schema={'script': str},
+            )
+        self.assertEqual(post.call_count, 2)
+

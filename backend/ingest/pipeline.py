@@ -4,20 +4,22 @@ Run via:  python manage.py ingest
 
 Moderation modes (Setting key `moderation_mode`):
   auto   — the brain classifies and publishes everything (current behavior)
-  hermes — new signals are held as `pending`; Hermes cron approves/rejects
-           them via `pending_signals` + `moderate`, and only approved
-           signals consume brain tokens.
+  worker — new signals are held as `pending`; the durable moderation
+           worker classifies them in fenced batches, and only approved
+           signals consume brain tokens. Legacy value 'hermes' reads as
+           'worker'.
 """
 
 import json
 import logging
 import re
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
 from brain.client import BrainClient, BrainError, CLASSIFY_SYSTEM, CLASSIFY_USER, SUMMARIZE_SYSTEM, SUMMARIZE_USER
-from brain.models import IngestRun, Setting, Signal, Story
+from brain.models import IngestRun, ModerationDispatch, Setting, Signal, StoryResearchJob, Story
 from brain.taste import adjust_story_score, clean_keywords, interest_factor, vote_factor
 from ingest.fetchers import content_hash, fetch_all
 
@@ -51,9 +53,20 @@ def story_fit(story):
     return interest_factor(story), vote_factor(story)
 
 
+MODE_ALIASES = {'hermes': 'worker'}
+
+
+def normalize_mode(mode):
+    """Map legacy mode names to current ones ('hermes' -> 'worker')."""
+    return MODE_ALIASES.get(str(mode).strip().lower(), str(mode).strip().lower())
+
+
 def moderation_mode():
-    """Current moderation mode: 'hermes' (always — the brain never auto-publishes)."""
-    return Setting.get('moderation_mode', 'hermes')
+    """Current moderation mode: 'worker' (durable fenced batches) or 'auto'.
+
+    A stored legacy value 'hermes' reads as 'worker' without rewriting the row.
+    """
+    return normalize_mode(Setting.get('moderation_mode', 'worker'))
 
 
 def youtube_enabled():
@@ -191,9 +204,26 @@ def _summarize(brain, story):
 
 def _publish_signal(brain, signal, existing_context, run):
     """Classify an approved signal and create/attach its story. Returns the story or None."""
+    # If a previous attempt created a Story before the process died, resume
+    # that association instead of creating a second Story.
+    if signal.duplicate_of_id:
+        existing = Story.objects.filter(pk=signal.duplicate_of_id).first()
+        if existing:
+            signal.processed = True
+            existing.signals.add(signal)
+            StoryResearchJob.objects.get_or_create(story=existing)
+            run.stories_updated += 1
+            return existing
+
     result = _classify(brain, signal, existing_context)
     if not result:
         return None
+
+    # Spotted signals (from a user-triggered "go hunting" search) always
+    # publish into the 'spotted' category, regardless of what the classifier
+    # guessed — the hunt is the editorial signal.
+    if getattr(signal, 'spotted', False):
+        result['category'] = 'spotted'
 
     signal.category = result['category']
     signal.importance = result['importance']
@@ -206,6 +236,7 @@ def _publish_signal(brain, signal, existing_context, run):
             signal.duplicate_of = target
             signal.save()
             target.signals.add(signal)
+            StoryResearchJob.objects.get_or_create(story=target)
             run.stories_updated += 1
             return target
         except Story.DoesNotExist:
@@ -232,12 +263,13 @@ def _publish_signal(brain, signal, existing_context, run):
     if summary:
         story.summary = summary
         story.save(update_fields=['summary'])
+    StoryResearchJob.objects.get_or_create(story=story)
     return story
 
 
-def run_ingest():
+def run_ingest(run=None):
     """Execute one full ingestion cycle. Returns the IngestRun."""
-    run = IngestRun.objects.create()
+    run = run or IngestRun.objects.create()
     brain = BrainClient()
     mode = moderation_mode()
     include_youtube = youtube_enabled()
@@ -270,6 +302,11 @@ def run_ingest():
                 'published_at': item.get('published_at'),
                 'content_hash': content_hash(item['url'], item['title']),
                 'video_id': item.get('video_id', ''),
+                'ingest_run': run,
+                # Fail closed: the initial INSERT pins the moderation status so a
+                # crash here can never leave a new Signal transiently approvable.
+                'moderation': Signal.Moderation.APPROVED if mode == 'auto' else Signal.Moderation.PENDING,
+                'moderated_by': 'auto' if mode == 'auto' else '',
             },
         )
         if created:
@@ -290,18 +327,23 @@ def run_ingest():
             run.stories_updated += 1
             continue
 
-        if mode == 'hermes':
-            # Hold for Hermes moderation — no brain tokens spent yet.
-            signal.moderation = Signal.Moderation.PENDING
-            signal.moderated_by = ''
-            signal.save()
+        if mode != 'auto':
+            # Worker mode: already inserted as `pending`; no local auto-publish.
             continue
 
-        # auto mode: the brain moderates and publishes.
-        signal.moderation = Signal.Moderation.APPROVED
-        signal.moderated_by = 'auto'
-        signal.save()
+        # auto mode: explicitly approved in the initial INSERT (moderated_by=auto).
         _publish_signal(brain, signal, existing_context, run)
+
+    if mode != 'auto' and Signal.objects.filter(
+        ingest_run=run, moderation=Signal.Moderation.PENDING
+    ).exists():
+        ModerationDispatch.objects.get_or_create(
+            ingest_run=run,
+            # Task 17/23: dispatch eligibility follows the live-write gate, so
+            # dispatches created while writes are enabled are claimable at
+            # once; existing rows are never rewritten (review amendment M2).
+            defaults={'execution_enabled': settings.MODERATION_WRITES_ENABLED},
+        )
 
     run.status = IngestRun.Status.DONE
     run.finished_at = timezone.now()
@@ -313,69 +355,14 @@ def run_ingest():
     return run
 
 
-def _log_moderation(signal, decision, moderator):
-    """Record a moderation decision in BrainLog so the live stream shows it."""
-    from brain.models import BrainLog
-    BrainLog.objects.create(
-        stage=BrainLog.Stage.MODERATE,
-        signal=signal,
-        system_prompt='',
-        user_prompt='',
-        response=json.dumps({'decision': decision, 'moderator': moderator}),
-        ok=True,
-        duration_ms=0,
+def moderate_signal(signal_id, decision, moderator='hermes', claim_token=None, reason=''):
+    """Apply a moderation decision and queue expensive publication work."""
+    from ingest.moderation_queue import decide_signal
+
+    return decide_signal(
+        signal_id,
+        decision,
+        moderator=moderator,
+        claim_token=claim_token,
+        reason=reason,
     )
-
-
-def moderate_signal(signal_id, decision, moderator='hermes'):
-    """Approve or reject a pending signal. Approving publishes it via the brain.
-
-    Returns (signal, story_or_none, error_or_none).
-    """
-    try:
-        signal = Signal.objects.get(pk=signal_id)
-    except Signal.DoesNotExist:
-        return None, None, f'Signal {signal_id} not found'
-
-    if signal.moderation != Signal.Moderation.PENDING:
-        return signal, None, f'Signal {signal_id} is not pending (currently {signal.moderation})'
-
-    if decision == 'reject':
-        signal.moderation = Signal.Moderation.REJECTED
-        signal.moderated_by = moderator
-        signal.save()
-        _log_moderation(signal, 'reject', moderator)
-        return signal, None, None
-
-    if decision == 'approve':
-        signal.moderation = Signal.Moderation.APPROVED
-        signal.moderated_by = moderator
-        signal.save()
-        _log_moderation(signal, 'approve', moderator)
-        run = IngestRun.objects.create()
-        brain = BrainClient()
-        story = _publish_signal(brain, signal, _existing_stories_context(), run)
-        if story is None:
-            # Brain failures must not strand an item as approved without a
-            # Story. Keep it retryable for the next moderation pass.
-            signal.moderation = Signal.Moderation.PENDING
-            signal.moderated_by = ''
-            signal.save(update_fields=['moderation', 'moderated_by', 'updated_at'])
-            run.status = IngestRun.Status.FAILED
-            run.errors = 'Story publication failed; signal returned to pending for retry.'
-            run.finished_at = timezone.now()
-            run.save(update_fields=['status', 'errors', 'finished_at', 'updated_at'])
-            return signal, None, f'Signal {signal_id} could not be published; returned to pending'
-
-        # Deep research: fetch full text + brain analysis
-        try:
-            from ingest.research import research_story
-            research_story(story)
-        except Exception as exc:  # noqa: BLE001 — research must never break moderation
-            logger.warning('Research failed for story %s: %s', story.pk, exc)
-        run.status = IngestRun.Status.DONE
-        run.finished_at = timezone.now()
-        run.save()
-        return signal, story, None
-
-    return signal, None, f'Unknown decision: {decision}'

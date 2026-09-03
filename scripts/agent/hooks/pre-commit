@@ -1,0 +1,24 @@
+#!/bin/sh
+# pre-commit — lightweight. Enforces the tree lock (warns if the tree is not
+# locked, or locked by someone else) but does NOT block WIP commits — agents
+# commit small increments frequently, so blocking on red would stall progress.
+# The HARD gate on a red suite lives in pre-merge-commit.
+
+set -u
+
+if [ "${SKIP_GATE:-0}" = "1" ]; then
+  echo "[pre-commit] SKIP_GATE=1 — skipping"
+  exit 0
+fi
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo '.')
+LOCK="$ROOT/.git/agent-lock"
+
+if [ -d "$LOCK" ]; then
+  echo "[pre-commit] tree-lock held by: $(cat "$LOCK/holder" 2>/dev/null || echo '?') — ok to commit"
+else
+  echo "[pre-commit] WARNING: tree is NOT locked."
+  echo "[pre-commit]   run 'scripts/agent/tree-lock.sh acquire \"<reason>\"' to serialize parallel sessions."
+fi
+
+exit 0

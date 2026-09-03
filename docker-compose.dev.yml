@@ -1,0 +1,296 @@
+name: ai-news-dashboard-dev
+
+# Isolated NAS development stack.
+# Production remains in docker-compose.yml on port 8002.
+services:
+  backend:
+    build:
+      context: ${AI_NEWS_DEV_SOURCE:-.}
+      dockerfile: Dockerfile.backend
+    env_file:
+      - ${AI_NEWS_DEV_ENV_FILE:-.env}
+    environment:
+      DJANGO_DEBUG: "1"
+      DATABASE_PATH: /data/db.sqlite3
+      MEDIA_ROOT: /data/media
+      STATIC_ROOT: /data/static
+      ALLOWED_HOSTS: "192.168.1.2,localhost,127.0.0.1,backend"
+      CSRF_TRUSTED_ORIGINS: "http://192.168.1.2:8003,http://localhost:8003,http://127.0.0.1:8003"
+      CORS_ALLOWED_ORIGINS: "http://192.168.1.2:8003,http://localhost:8003,http://127.0.0.1:8003"
+      BRAIN_BASE_URL: "https://192.168.1.3/hermes-brain/v1"
+      BRAIN_PROVIDER: "pi-hermes-bridge"
+      BRAIN_MODEL: "gpt-5.6-luna"
+      BRAIN_CA_CERT: /run/secrets/pi-caddy-root.crt
+      BRAIN_TIMEOUT: "240"
+      BRAIN_MAX_TOKENS: "1200"
+      BRAIN_RETRIES: "3"
+      BRIEFING_JOBS_ENABLED: "1"
+      # Dev policy: enable new dispatches; existing rows are never rewritten.
+      MODERATION_WRITES_ENABLED: "1"
+      AKS_DAILY_TTS_MODEL: "ella-v1-17b"
+      AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
+      AKS_JETSON_TTS_KNOWN_HOSTS: "/root/.ssh/known_hosts"
+    working_dir: /app
+    entrypoint: []
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
+      - /mnt/user/appdata/ai-news-dashboard-dev/data:/data
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pi-caddy-root.crt:/run/secrets/pi-caddy-root.crt:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/jetson-tts-key:/run/secrets/jetson-tts-key:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/jetson-ssh-config:/root/.ssh/config:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/jetson-known-hosts:/root/.ssh/known_hosts:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-key:/run/secrets/pc-tts-key:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-known-hosts:/run/secrets/pc-tts-known-hosts:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pi-pc-control-token:/run/secrets/pi-pc-control-token:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command:
+      - sh
+      - -c
+      - >-
+        python manage.py collectstatic --noinput
+        && exec python manage.py runserver 0.0.0.0:8000
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=5)
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+
+  briefing-worker:
+    build:
+      context: ${AI_NEWS_DEV_SOURCE:-.}
+      dockerfile: Dockerfile.backend
+    env_file:
+      - ${AI_NEWS_DEV_ENV_FILE:-.env}
+    environment:
+      DJANGO_DEBUG: "1"
+      DATABASE_PATH: /data/db.sqlite3
+      MEDIA_ROOT: /data/media
+      STATIC_ROOT: /data/static
+      ALLOWED_HOSTS: "192.168.1.2,localhost,127.0.0.1,backend"
+      CSRF_TRUSTED_ORIGINS: "http://192.168.1.2:8003,http://localhost:8003,http://127.0.0.1:8003"
+      CORS_ALLOWED_ORIGINS: "http://192.168.1.2:8003,http://localhost:8003,http://127.0.0.1:8003"
+      BRAIN_BASE_URL: "https://192.168.1.3/hermes-brain/v1"
+      BRAIN_PROVIDER: "pi-hermes-bridge"
+      BRAIN_MODEL: "gpt-5.6-luna"
+      BRAIN_CA_CERT: /run/secrets/pi-caddy-root.crt
+      BRAIN_TIMEOUT: "240"
+      BRAIN_MAX_TOKENS: "1200"
+      BRAIN_RETRIES: "3"
+      BRIEFING_JOBS_ENABLED: "1"
+      # Dev policy: enable new dispatches; existing rows are never rewritten.
+      MODERATION_WRITES_ENABLED: "1"
+      AKS_DAILY_TTS_MODEL: "ella-v1-17b"
+      AKS_PC_ELLA_ADAPTER_DIR: "/home/kosello/qwen-ella-lora/checkpoint-epoch-9"
+      AKS_JETSON_TTS_KNOWN_HOSTS: "/root/.ssh/known_hosts"
+      AKS_BRIEFING_TTS_PREFER_HOST: "jetson"
+      BRIEFING_WORKER_HEARTBEAT: "/data/briefing-worker-heartbeat"
+    working_dir: /app
+    entrypoint: []
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
+      - /mnt/user/appdata/ai-news-dashboard-dev/data:/data
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pi-caddy-root.crt:/run/secrets/pi-caddy-root.crt:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/jetson-tts-key:/run/secrets/jetson-tts-key:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/jetson-ssh-config:/root/.ssh/config:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/jetson-known-hosts:/root/.ssh/known_hosts:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-key:/run/secrets/pc-tts-key:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pc-tts-known-hosts:/run/secrets/pc-tts-known-hosts:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/pi-pc-control-token:/run/secrets/pi-pc-control-token:ro
+    command:
+      - sh
+      - -c
+      - >-
+        exec python manage.py run_briefing_worker --poll-seconds 2
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, sys, time;
+          hb = os.environ.get("BRIEFING_WORKER_HEARTBEAT", "/data/briefing-worker-heartbeat");
+          sys.exit(0 if os.path.exists(hb) and time.time() - os.path.getmtime(hb) < 300 else 1)
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+    restart: unless-stopped
+
+  content-worker:
+    extends:
+      service: briefing-worker
+    environment:
+      BRIEFING_WORKER_HEARTBEAT: "/data/content-worker-heartbeat"
+    command:
+      - sh
+      - -c
+      - >-
+        exec python manage.py run_content_worker --poll-seconds 2
+
+  frontend:
+    image: node:22-bookworm-slim
+    working_dir: /workspace
+    environment:
+      VITE_DEV_API_TARGET: http://backend:8000
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}:/workspace
+      - ai-news-dashboard-dev-node-modules:/workspace/node_modules
+    command:
+      - sh
+      - -c
+      - >-
+        if [ ! -x node_modules/.bin/vite ]
+        || [ package-lock.json -nt node_modules/.package-lock.json ]; then
+          npm ci;
+        fi;
+        exec npm run dev -- --host 0.0.0.0 --port 5173
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "192.168.1.2:8003:5173"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:5173/').then(r =>
+          process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  migrate:
+    build:
+      context: ${AI_NEWS_DEV_SOURCE:-.}
+      dockerfile: Dockerfile.backend
+    env_file:
+      - ${AI_NEWS_DEV_ENV_FILE:-.env}
+    environment:
+      DATABASE_PATH: /data/db.sqlite3
+      MEDIA_ROOT: /data/media
+    working_dir: /app
+    entrypoint: []
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
+      - /mnt/user/appdata/ai-news-dashboard-dev/data:/data
+    command:
+      - sh
+      - -c
+      - >-
+        python manage.py migrate --noinput
+        && python manage.py collectstatic --noinput
+    restart: "no"
+
+  moderation-service:
+    build:
+      context: ${AI_NEWS_DEV_SOURCE:-.}
+      dockerfile: Dockerfile.backend
+    working_dir: /app
+    entrypoint: []
+    # NO env_file (S2), no host port, no /data. Secret files only, read-only.
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings
+      MODERATION_SERVICE_TOKEN_FILE: /run/secrets/moderation-service-token
+      MODERATION_PROVIDER_KEY_FILE: /run/secrets/ollama-cloud-api-key
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/moderation-service-token:/run/secrets/moderation-service-token:ro
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/ollama-cloud-api-key:/run/secrets/ollama-cloud-api-key:ro
+    command:
+      - sh
+      - -c
+      - >-
+        exec python manage.py run_moderation_service
+        --host 0.0.0.0 --port 8090 --concurrency 2
+    networks:
+      - moderation-control
+      - moderation-egress
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=4)
+      interval: 30s
+      timeout: 8s
+      retries: 5
+      start_period: 15s
+
+  moderation-worker:
+    build:
+      context: ${AI_NEWS_DEV_SOURCE:-.}
+      dockerfile: Dockerfile.backend
+    working_dir: /app
+    entrypoint: []
+    # Standalone definition (S2): no extends, no env_file — only explicit env.
+    environment:
+      DJANGO_SETTINGS_MODULE: config.settings
+      DATABASE_PATH: /data/db.sqlite3
+      MEDIA_ROOT: /data/media
+      STATIC_ROOT: /data/static
+      ALLOWED_HOSTS: "backend,localhost"
+      MODERATION_SERVICE_URL: http://moderation-service:8090
+      MODERATION_SERVICE_TOKEN_FILE: /run/secrets/moderation-service-token
+      MODERATION_WORKER_ENABLED: "1"
+      MODERATION_WORKER_HEARTBEAT: /data/moderation-worker-heartbeat
+      # Dev policy: enable new dispatches; existing rows are never rewritten.
+      MODERATION_WRITES_ENABLED: "1"
+    volumes:
+      - ${AI_NEWS_DEV_SOURCE:-.}/backend:/app
+      - /mnt/user/appdata/ai-news-dashboard-dev/data:/data
+      - /mnt/user/appdata/ai-news-dashboard-dev/secrets/moderation-service-token:/run/secrets/moderation-service-token:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      moderation-service:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - >-
+        exec python manage.py run_moderation_worker --poll-seconds 3
+    networks:
+      - default
+      - moderation-control
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, sys, time;
+          hb = os.environ.get("MODERATION_WORKER_HEARTBEAT", "");
+          sys.exit(0 if hb and os.path.exists(hb) and time.time() - os.path.getmtime(hb) < 300 else 1)
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+    restart: unless-stopped
+
+volumes:
+  ai-news-dashboard-dev-node-modules:
+
+networks:
+  moderation-control:
+    internal: true
+  moderation-egress:

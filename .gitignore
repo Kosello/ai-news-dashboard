@@ -13,6 +13,9 @@ ollama_api_key.txt
 node_modules/
 dist/
 
+# Generated test bundle artifacts
+tests/.story-card-basket.bundle.mjs
+
 # Local runtime data
 backend/db.sqlite3
 backend/media/

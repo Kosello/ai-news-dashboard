@@ -1,0 +1,22 @@
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential libxml2-dev libxslt1-dev openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY backend/requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+COPY backend/ /app/
+COPY docker/backend-entrypoint.sh /usr/local/bin/backend-entrypoint
+RUN chmod 0755 /usr/local/bin/backend-entrypoint \
+    && mkdir -p /data/media /data/static
+
+EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/backend-entrypoint"]

@@ -13,6 +13,8 @@ import requests
 
 from django.conf import settings
 
+from brain.routing import route_plan_request_payload
+
 def read_key_file(path, key):
     """Read one exact KEY=value entry without logging or normalizing the value."""
     try:
@@ -35,13 +37,18 @@ def resolve_api_key(base_url=''):
     bridge_route = 'hermes-brain' in (base_url or '') or os.environ.get('BRAIN_PROVIDER') == 'pi-hermes-bridge'
     candidates = []
     if bridge_route:
+        # S1: while the pi-hermes-bridge route is active the only credential
+        # is the bridge token. Ollama Cloud env/file fallbacks are skipped so
+        # removing OLLAMA_API_KEY from dashboard envs can never change brain
+        # behaviour (Task 16/Gate C).
         candidates.append(lambda: read_key_file(Path.home() / '.hermes' / 'pi-hermes-bridge.env', 'BRIDGE_TOKEN'))
-    candidates.extend([
-        lambda: os.environ.get('OLLAMA_API_KEY', ''),
-        lambda: (Path.home() / '.hermes' / 'ollama_api_key.txt').read_text().strip(),
-        lambda: (Path.home() / '.ollama-cloud-api-key.txt').read_text().strip(),
-        lambda: read_key_file(Path.home() / '.hermes' / 'pi-hermes-bridge.env', 'BRIDGE_TOKEN'),
-    ])
+    else:
+        candidates.extend([
+            lambda: os.environ.get('OLLAMA_API_KEY', ''),
+            lambda: (Path.home() / '.hermes' / 'ollama_api_key.txt').read_text().strip(),
+            lambda: (Path.home() / '.ollama-cloud-api-key.txt').read_text().strip(),
+            lambda: read_key_file(Path.home() / '.hermes' / 'pi-hermes-bridge.env', 'BRIDGE_TOKEN'),
+        ])
     for candidate in candidates:
         try:
             value = candidate()
@@ -59,7 +66,8 @@ class BrainError(Exception):
 class BrainClient:
     def __init__(self):
         self.base_url = settings.BRAIN_BASE_URL
-        self.model = settings.BRAIN_MODEL
+        self.route_plan = route_plan_request_payload()
+        self.model = self.route_plan['primary']['model']
         self.api_key = settings.BRAIN_API_KEY or resolve_api_key(self.base_url)
         self.ca_cert = getattr(settings, 'BRAIN_CA_CERT', '')
         self.timeout = settings.BRAIN_TIMEOUT
@@ -72,7 +80,7 @@ class BrainClient:
             'Content-Type': 'application/json',
         }
 
-    def chat(self, messages, max_tokens=None, temperature=0.2, retries=3, backoff=2.0):
+    def chat(self, messages, max_tokens=None, temperature=0.2, reasoning_effort='max', retries=3, backoff=2.0, target_words=None):
         """Send a chat completion with retry/backoff. Returns the content string."""
         if not self.api_key:
             raise BrainError('No brain bridge credential found (BRAIN_API_KEY or ~/.hermes/pi-hermes-bridge.env)')
@@ -82,8 +90,10 @@ class BrainClient:
             'messages': messages,
             'temperature': temperature,
             'max_tokens': max_tokens or self.max_tokens,
-            'reasoning_effort': 'max',
+            'reasoning_effort': reasoning_effort,
             'response_format': {'type': 'json_object'},
+            'brain_route_plan': self.route_plan,
+            'target_words': target_words,
         }
 
         last_error = None
@@ -114,7 +124,26 @@ class BrainClient:
 
         raise last_error
 
-    def chat_json(self, system, user, max_tokens=None, stage='classify', story=None, signal=None):
+    @staticmethod
+    def _validate_schema(parsed, schema):
+        """Check a parsed dict against a required-fields schema.
+
+        schema is a dict mapping field name -> expected type (e.g. str).
+        Returns None if valid, or a human-readable error string.
+        """
+        if schema is None:
+            return None
+        if not isinstance(parsed, dict):
+            return f"expected a JSON object, got {type(parsed).__name__}"
+        for field, expected_type in schema.items():
+            if field not in parsed:
+                return f"missing required field: {field}"
+            value = parsed[field]
+            if not isinstance(value, expected_type):
+                return f"field {field!r} has wrong type: expected {expected_type.__name__}, got {type(value).__name__}"
+        return None
+
+    def chat_json(self, system, user, max_tokens=None, stage='classify', story=None, signal=None, reasoning_effort='max', schema=None, target_words=None):
         """Chat completion that must return a JSON object. Parses and validates.
 
         The model emits a `reasoning` field that consumes part of the token
@@ -134,9 +163,12 @@ class BrainClient:
                     {'role': 'user', 'content': user},
                 ],
                 max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+                target_words=target_words,
             )
             parsed = self._parse_json(content)
-            if isinstance(parsed, dict):
+            schema_error = self._validate_schema(parsed, schema)
+            if isinstance(parsed, dict) and schema_error is None:
                 BrainLog.objects.create(
                     stage=stage, story=story, signal=signal,
                     system_prompt=system, user_prompt=user, response=content,
@@ -157,16 +189,19 @@ class BrainClient:
                 ],
                 max_tokens=max_tokens,
                 temperature=0.0,
+                reasoning_effort=reasoning_effort,
+                target_words=target_words,
             )
             parsed = self._parse_json(content)
-            if isinstance(parsed, dict):
+            schema_error = self._validate_schema(parsed, schema)
+            if isinstance(parsed, dict) and schema_error is None:
                 BrainLog.objects.create(
                     stage=stage, story=story, signal=signal,
                     system_prompt=system, user_prompt=user, response=content,
                     ok=True, duration_ms=int((_time.monotonic() - started) * 1000),
                 )
                 return parsed
-            raise BrainError(f'Brain returned invalid JSON object twice: {content[:200]}')
+            raise BrainError(f'Brain returned invalid JSON object twice: {schema_error or content[:200]}')
         except BrainError as exc:
             BrainLog.objects.create(
                 stage=stage, story=story, signal=signal,

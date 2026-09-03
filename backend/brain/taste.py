@@ -12,6 +12,7 @@ vote_factor — the user's own vote on THIS story:
   • 👍 ×1.5   • 👎 ×0.5   • no vote ×1.0
 """
 
+import time
 import json
 import re
 
@@ -74,9 +75,27 @@ def story_keywords(story):
     return [normalize_keywords(k) for k in story.keywords]
 
 
+_INTEREST_MAP_CACHE = None
+_INTEREST_MAP_CACHE_AT = 0.0
+
 def interest_map():
-    """{keyword: weight} for the whole learned profile (cached per request)."""
-    return {i.keyword: i.weight for i in Interest.objects.all()}
+    """{keyword: weight} for the learned profile (memoized, 2s TTL)."""
+    global _INTEREST_MAP_CACHE, _INTEREST_MAP_CACHE_AT
+    from django.db import connection as _conn
+    now = time.monotonic()
+    if _conn.in_atomic_block:
+        # inside a transaction (tests, atomic views): always read fresh
+        return {i.keyword: i.weight for i in Interest.objects.all()}
+    if _INTEREST_MAP_CACHE is None or (now - _INTEREST_MAP_CACHE_AT) > 2.0:
+        _INTEREST_MAP_CACHE = {i.keyword: i.weight for i in Interest.objects.all()}
+        _INTEREST_MAP_CACHE_AT = now
+    return _INTEREST_MAP_CACHE
+
+def invalidate_interest_map():
+    """Drop the memoized profile after Interest mutations."""
+    global _INTEREST_MAP_CACHE, _INTEREST_MAP_CACHE_AT
+    _INTEREST_MAP_CACHE = None
+    _INTEREST_MAP_CACHE_AT = 0.0
 
 
 def apply_feedback_weights(keywords, value, delta):
@@ -92,6 +111,7 @@ def apply_feedback_weights(keywords, value, delta):
             continue
         interest.weight = max(MIN_WEIGHT, min(MAX_WEIGHT, interest.weight + delta))
         interest.save(update_fields=['weight', 'updated_at'])
+    invalidate_interest_map()
 
 
 def interest_factor(story, profile=None):
@@ -130,3 +150,10 @@ def adjust_story_score(story, base_score):
 def extract_keywords_from_text(text):
     """Fallback extraction from pasted text when the brain call fails."""
     return clean_keywords([w for w in _KEYWORD_RE.findall((text or '').lower()) if len(w) >= 4][:40])
+
+def _invalidate_on_interest_change(sender, instance, **kwargs):
+    invalidate_interest_map()
+
+from django.db.models.signals import post_save, post_delete
+post_save.connect(_invalidate_on_interest_change, sender=Interest)
+post_delete.connect(_invalidate_on_interest_change, sender=Interest)

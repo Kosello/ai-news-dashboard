@@ -11,6 +11,11 @@ export function OptionsPanel() {
   const toggleYoutubeSearch = () => updateSettings({ youtube_search_enabled: !settings.youtube_search_enabled })
   const saveBlacklist = () => updateSettings({ source_blacklist: blacklistInput })
 
+  const tts = settings.tts || { primary: null, fallbacks: [], providers: [] }
+  const ttsProviders = tts.providers || []
+  const ttsPrimary = tts.primary?.key || 'kokoro'
+  const setTtsPrimary = (key) => updateSettings({ tts: { primary: key, fallbacks: (tts.fallbacks || []).map((f) => f.key) } })
+
   return (
     <div className="options-overlay" onClick={closeSettings}>
       <aside className="options-panel" onClick={(event) => event.stopPropagation()}>
@@ -27,10 +32,37 @@ export function OptionsPanel() {
 
           <div className="option-row">
             <div className="option-copy">
-              <strong>Hermes — always moderates</strong>
-              <small>Every new signal is held in a queue. Hermes reviews it, approves or rejects, and only approved signals reach the feed. The brain never auto-publishes.</small>
+              <strong>Model worker — always moderates</strong>
+              <small>Every new signal is held in a queue. The model worker reviews it, approves or rejects, and only approved signals reach the feed. The brain never auto-publishes.</small>
             </div>
             <span className="option-badge">ON</span>
+          </div>
+        </section>
+
+        <section className="options-section">
+          <div className="options-section-head">
+            <span>BRIEFING AUDIO</span>
+            <small>Where manual briefings are generated</small>
+          </div>
+
+          <div className="option-row">
+            <div className="option-copy">
+              <strong>Voice provider</strong>
+              <small>Which TTS engine generates audio. Kokoro is small, fast, and runs on the PC. You can add your own local SSH model or an HTTP endpoint like ElevenLabs.</small>
+            </div>
+            <div className="host-options">
+              {ttsProviders.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  title={opt.label}
+                  className={`host-option ${ttsPrimary === opt.key ? 'on' : ''}`}
+                  onClick={() => setTtsPrimary(opt.key)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </section>
 

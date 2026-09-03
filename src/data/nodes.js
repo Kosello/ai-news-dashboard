@@ -7,6 +7,7 @@ export const CATEGORIES = {
   research: { label: 'Research', color: '#34d399' },
   news:     { label: 'News',     color: '#fb923c' },
   social:   { label: 'Social',   color: '#f472b6' },
+  spotted:  { label: 'Spotted',  color: '#fbbf24' },
 }
 
 const jitter = (c, r = 2.2) => [

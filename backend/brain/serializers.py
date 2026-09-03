@@ -20,7 +20,7 @@ class SignalSerializer(serializers.ModelSerializer):
         return obj.get_source_display()
 
 
-class StorySerializer(serializers.ModelSerializer):
+class StoryDetailSerializer(serializers.ModelSerializer):
     """Feed + Must Know + drawer shape."""
 
     id = serializers.CharField(source='pk', read_only=True)
@@ -151,3 +151,10 @@ class StorySerializer(serializers.ModelSerializer):
             {'id': str(s.pk), 'title': s.title, 'category': s.category}
             for _, s in scored[:4]
         ]
+
+
+class StoryListSerializer(StoryDetailSerializer):
+    """Feed rows: same shape minus related (the N+1) and research blob."""
+
+    class Meta(StoryDetailSerializer.Meta):
+        fields = [f for f in StoryDetailSerializer.Meta.fields if f not in ('related', 'research')]
