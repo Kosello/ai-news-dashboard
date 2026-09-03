@@ -219,6 +219,12 @@ def _publish_signal(brain, signal, existing_context, run):
     if not result:
         return None
 
+    # Spotted signals (from a user-triggered "go hunting" search) always
+    # publish into the 'spotted' category, regardless of what the classifier
+    # guessed — the hunt is the editorial signal.
+    if getattr(signal, 'spotted', False):
+        result['category'] = 'spotted'
+
     signal.category = result['category']
     signal.importance = result['importance']
     signal.processed = True

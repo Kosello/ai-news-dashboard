@@ -71,6 +71,9 @@ class Signal(TimeStampedModel):
     )
     # YouTube video id (for embeds)
     video_id = models.CharField(max_length=32, blank=True, default='')
+    # True when this signal came from a user-triggered "go hunting" search
+    # (permissive moderation rubric applies; publishes as a 'spotted' story).
+    spotted = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['-published_at']
@@ -88,6 +91,7 @@ class Story(TimeStampedModel):
         RESEARCH = 'research', 'Research'
         NEWS = 'news', 'News'
         SOCIAL = 'social', 'Social'
+        SPOTTED = 'spotted', 'Spotted'
 
     class Decay(models.TextChoices):
         SLOW = 'slow', 'Slow'

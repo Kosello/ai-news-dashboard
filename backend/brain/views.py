@@ -623,6 +623,23 @@ def story_find_more(request, pk):
     return Response(result)
 
 
+@api_view(['POST'])
+def hunt_view(request):
+    """User-triggered 'go hunting': search the web for interesting new AI
+    things and queue them for moderation.
+
+    Body: {'query': 'optional search terms'}. Creates `spotted` pending
+    Signals that flow through the normal moderation pipeline with a permissive
+    rubric (approve unless clearly irrelevant/duplicate/low-quality) — never
+    auto-approved. Returns {'queued': n, 'sources': [...], 'query': q}.
+    """
+    from ingest.hunting import run_hunt
+
+    query = str((request.data or {}).get('query', '')).strip()
+    result = run_hunt(query)
+    return Response(result)
+
+
 @api_view(['GET', 'POST'])
 def voice_view(request):
     """Voice summaries: latest selections plus the playable archive.

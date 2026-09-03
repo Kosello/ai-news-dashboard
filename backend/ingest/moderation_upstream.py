@@ -41,7 +41,14 @@ SYSTEM_PROMPT = (
     "For every signal decide 'approve' or 'reject' for publication and give a "
     "one-sentence reason. Reply with ONLY a JSON object: "
     '{"decisions": [{"id": "<signal id>", "decision": "approve|reject", "reason": "..."}]} '
-    "covering every id exactly once."
+    "covering every id exactly once. "
+    "A signal with the field \"spotted\": true came from a user-triggered "
+    "'go hunting' search for interesting new AI things. For spotted signals "
+    "use a PERMISSIVE rubric: approve unless the item is clearly irrelevant "
+    "to AI, an obvious duplicate of an existing story, or low-quality spam. "
+    "Spotted signals are still reviewed by you and are never auto-approved; "
+    "you must still decide each one. Non-spotted signals keep the normal "
+    "strict rubric."
 )
 
 # Approved endpoint — fixed, never derived from request data.
@@ -111,7 +118,7 @@ def build_messages(signals: list) -> list:
     into the system prompt."""
     payload = json.dumps(
         [
-            {k: s.get(k, "") for k in ("id", "title", "source", "text")}
+            {k: s.get(k, "") for k in ("id", "title", "source", "text", "spotted")}
             for s in signals
         ],
         ensure_ascii=False,

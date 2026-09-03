@@ -48,6 +48,10 @@ export function findMore(id) {
   return request(`/stories/${id}/find_more/`, { method: 'POST' })
 }
 
+export function hunt(query = '') {
+  return request('/hunt/', { method: 'POST', body: JSON.stringify({ query }) })
+}
+
 export function fetchInterests() {
   return request('/interests/')
 }

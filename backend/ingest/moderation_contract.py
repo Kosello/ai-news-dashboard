@@ -81,6 +81,7 @@ def signal_snapshot(signal: Any) -> dict[str, Any]:
         "published_at": signal.published_at.isoformat() if signal.published_at else None,
         "text": (signal.text or "")[:MAX_TEXT],
         "ingest_run_id": signal.ingest_run_id,
+        "spotted": bool(getattr(signal, "spotted", False)),
     }
 
 
@@ -138,7 +139,7 @@ def parse_request(raw: bytes) -> dict[str, Any]:
     for item in signals:
         if not isinstance(item, dict):
             raise ContractError("each signal must be an object")
-        allowed = {"id", "source", "title", "url", "author", "published_at", "text", "input_sha256", "ingest_run_id"}
+        allowed = {"id", "source", "title", "url", "author", "published_at", "text", "input_sha256", "ingest_run_id", "spotted"}
         extra = set(item) - allowed
         if extra:
             raise ContractError(f"unknown signal fields: {sorted(extra)}")
@@ -170,6 +171,9 @@ def _check_signal_fields(item: dict[str, Any]) -> None:
     run_id = item.get("ingest_run_id")
     if run_id is not None and not isinstance(run_id, int):
         raise ContractError("ingest_run_id must be an integer or null")
+    spotted = item.get("spotted")
+    if spotted is not None and not isinstance(spotted, bool):
+        raise ContractError("spotted must be a boolean or null")
 
 
 def _check_bounded(value: Any, field: str, maximum: int, required: bool = False) -> None:

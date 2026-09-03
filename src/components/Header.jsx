@@ -7,6 +7,7 @@ export function Header() {
     stories, openSettings, viewMode, setViewMode, refresh, refreshing,
     queue, openQueue, openStream, openInterests,
     generateVoice, voiceGenerating, voice,
+    hunt, hunting,
   } = useStore()
 
   const categoryCounts = Object.keys(CATEGORIES).reduce((counts, key) => {
@@ -67,6 +68,17 @@ export function Header() {
         <span className="queue-dot" />
         <small>QUEUE</small>
         <b className="queue-count">{pending > 0 ? pending : '0'}</b>
+      </button>
+
+      <button
+        type="button"
+        className={`hunt-btn ${hunting ? 'hunting' : ''}`}
+        onClick={() => hunt()}
+        disabled={hunting}
+        title="Go hunting — search the web for interesting new AI things"
+      >
+        <span>{hunting ? '◌' : '⌖'}</span>
+        <small>{hunting ? 'HUNTING' : 'GO HUNTING'}</small>
       </button>
 
       <button

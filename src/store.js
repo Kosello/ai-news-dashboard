@@ -15,6 +15,7 @@ import {
   generateCustomVoice,
   generateDailyVoice,
   generateStoryVoice,
+  hunt,
   resolveBriefingJob,
   resumeBriefingJob,
   retryBriefingJob,
@@ -297,6 +298,22 @@ export const useStore = create((set, get) => ({
     } catch (error) {
       set({ error: String(error.message || error) })
       return null
+    }
+  },
+
+  // Go hunting: search the web for interesting new AI things
+  hunting: false,
+  hunt: async (query = '') => {
+    set({ hunting: true, error: null })
+    try {
+      const result = await hunt(query)
+      await Promise.all([get().loadStories(), get().loadQueue()])
+      return result
+    } catch (error) {
+      set({ error: String(error.message || error) })
+      return null
+    } finally {
+      set({ hunting: false })
     }
   },
 
