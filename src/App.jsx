@@ -272,7 +272,7 @@ export default function App() {
     <AppShell activeView={activeView} onNavigate={navigate} queueCount={queueCount}>
       {renderView()}
       {feedbackNotice && <div className="feedback-notice" role="status"><span>✓</span>{feedbackNotice}<button type="button" onClick={() => setFeedbackNotice('')}>Dismiss</button></div>}
-      {activeStory && <StoryReader story={activeStory} originView={readerOrigin} isSaved={savedIds.has(String(activeStory.id))} onClose={closeStory} onSave={toggleSaved} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onOpenStory={openStory} voice={voice} voiceGenerating={voiceGenerating} onPlayAudio={playStoryAudio} onRegenerateAudio={regenerateStoryAudio} audioTrackId={currentTrack?.id} audioPlaying={audioPlaying} inBasket={basket.includes(activeStory.id)} onToggleBasket={toggleBasket} />}
+      {activeStory && <StoryReader story={activeStory} originView={readerOrigin} isSaved={savedIds.has(String(activeStory.id))} onClose={closeStory} onSave={toggleSaved} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onOpenStory={openStory} voice={voice} voiceGenerating={voiceGenerating} onPlayAudio={playStoryAudio} onRegenerateAudio={regenerateStoryAudio} audioTrackId={currentTrack?.id} audioPlaying={audioPlaying} inBasket={() => basket.includes(activeStory.id)} onToggleBasket={toggleBasket} />}
       {whyStory && <WhyThisSheet story={whyStory} onClose={() => setWhyStory(null)} />}
       {feedbackStory && <FeedbackMenu story={feedbackStory} onSelect={selectFeedback} onClose={() => setFeedbackStory(null)} />}
       <CustomBriefingBar

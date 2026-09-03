@@ -40,7 +40,7 @@ export function StoryCard({ story, onOpen, onWhyThis, onFeedback, onSave, isSave
         <div className="story-card__actions">
           <button type="button" className="text-action text-action--primary" onClick={() => onOpen(story)}>Read <span aria-hidden="true">↗</span></button>
           <button type="button" className="text-action" onClick={() => onWhyThis(story)}>Why this?</button>
-          {onToggleBasket && <button type="button" className={`basket-toggle ${inBasketValue ? 'is-active' : ''}`} onClick={() => onToggleBasket(story)} aria-pressed={inBasketValue}>{inBasketValue ? '✓ Basketed' : '＋ Basket'}</button>}
+          {onToggleBasket && <button type="button" className={`basket-toggle ${inBasketValue ? 'is-active' : ''}`} onClick={() => onToggleBasket(story.id)} aria-pressed={inBasketValue}>{inBasketValue ? '✓ Basketed' : '＋ Basket'}</button>}
           <button type="button" className={`icon-action ${isSaved ? 'is-active' : ''}`} onClick={() => onSave(story)} aria-label={isSaved ? 'Remove from library' : 'Save story'}>{isSaved ? '★' : '☆'}</button>
           <button type="button" className="icon-action" onClick={() => onFeedback(story)} aria-label="Give feedback">•••</button>
         </div>

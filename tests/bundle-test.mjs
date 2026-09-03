@@ -10,6 +10,7 @@ await build({
   output: {
     format: 'esm',
   },
+  external: ['jsdom'],
   resolve: {
     // rolldown resolves node_modules from the project root
   },
