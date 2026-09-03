@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -15,9 +17,10 @@ class CurationSettingsAPITests(TestCase):
         self.assertEqual(response.status_code, 200)
         curation = response.data['curation']
         self.assertEqual(curation['primary']['key'], 'hermes-codex-luna')
+        self.assertEqual(curation['primary']['reasoning'], 'max')
         self.assertEqual(
             [item['key'] for item in curation['fallbacks']],
-            ['ollama-deepseek-flash', 'openrouter-luna'],
+            ['ollama-deepseek-flash', 'ollama-local-qwen'],
         )
         self.assertGreaterEqual(len(curation['options']), 3)
         rendered = str(response.data)
@@ -29,7 +32,7 @@ class CurationSettingsAPITests(TestCase):
         response = self.client.post('/api/settings/', {
             'curation': {
                 'primary': 'ollama-deepseek-flash',
-                'fallbacks': ['openrouter-luna', 'hermes-codex-luna'],
+                'fallbacks': ['ollama-local-qwen', 'hermes-codex-luna'],
             }
         }, format='json')
 
@@ -38,18 +41,19 @@ class CurationSettingsAPITests(TestCase):
         self.assertEqual(curation['primary']['key'], 'ollama-deepseek-flash')
         self.assertEqual(
             [item['key'] for item in curation['fallbacks']],
-            ['openrouter-luna', 'hermes-codex-luna'],
+            ['ollama-local-qwen', 'hermes-codex-luna'],
         )
         client = BrainClient()
         self.assertEqual(client.route_plan['primary']['provider'], 'ollama-cloud')
         self.assertEqual(client.route_plan['primary']['model'], 'deepseek-v4-flash:0731')
-        self.assertEqual(client.route_plan['fallbacks'][0]['provider'], 'openrouter')
+        self.assertEqual(client.route_plan['primary']['reasoning'], 'max')
+        self.assertEqual(client.route_plan['fallbacks'][0]['provider'], 'ollama-local')
 
     def test_save_rejects_duplicate_or_unknown_fallbacks(self):
         duplicate = self.client.post('/api/settings/', {
             'curation': {
                 'primary': 'hermes-codex-luna',
-                'fallbacks': ['openrouter-luna', 'openrouter-luna'],
+                'fallbacks': ['ollama-local-qwen', 'ollama-local-qwen'],
             }
         }, format='json')
         unknown = self.client.post('/api/settings/', {
@@ -67,8 +71,9 @@ class CurationSettingsAPITests(TestCase):
             'curation_option': {
                 'action': 'create',
                 'label': 'Qwen curator',
-                'provider': 'ollama-cloud',
+                'provider': 'ollama-local',
                 'model': 'qwen3:4b',
+                'reasoning': 'high',
                 'api_key': 'must-not-be-stored',
             }
         }, format='json')
@@ -76,8 +81,50 @@ class CurationSettingsAPITests(TestCase):
         self.assertEqual(response.status_code, 200)
         option = CurationRouteOption.objects.get(key='qwen-curator')
         self.assertEqual(option.model, 'qwen3:4b')
+        self.assertEqual(option.provider, 'ollama-local')
+        self.assertEqual(option.reasoning, 'high')
         self.assertFalse(hasattr(option, 'api_key'))
         self.assertNotIn('must-not-be-stored', str(response.data))
+
+    @patch(
+        'brain.routing.get_provider_catalog',
+        return_value={
+            'providers': [
+                {'id': 'openrouter', 'models': [{'id': 'openai/gpt-5.6-luna'}]},
+            ],
+        },
+    )
+    def test_cloud_model_option_must_use_a_fetched_model_id(self, get_catalog):
+        response = self.client.post('/api/settings/', {
+            'curation_option': {
+                'action': 'create',
+                'label': 'OpenRouter curator',
+                'provider': 'openrouter',
+                'model': 'openai/gpt-5.6-luna',
+                'reasoning': 'medium',
+            }
+        }, format='json')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            CurationRouteOption.objects.get(key='openrouter-curator').model,
+            'openai/gpt-5.6-luna',
+        )
+        self.assertEqual(CurationRouteOption.objects.get(key='openrouter-curator').reasoning, 'medium')
+        get_catalog.assert_called_once_with()
+
+    def test_rejects_an_unknown_reasoning_level(self):
+        response = self.client.post('/api/settings/', {
+            'curation_option': {
+                'action': 'create',
+                'label': 'Local invalid reasoning',
+                'provider': 'ollama-local',
+                'model': 'qwen3:4b',
+                'reasoning': 'ridiculous',
+            }
+        }, format='json')
+
+        self.assertEqual(response.status_code, 400)
 
     def test_cannot_disable_an_active_route(self):
         response = self.client.post('/api/settings/', {
@@ -95,14 +142,14 @@ class CurationSettingsAPITests(TestCase):
         first = BrainClient()
         self.client.post('/api/settings/', {
             'curation': {
-                'primary': 'openrouter-luna',
+                'primary': 'ollama-local-qwen',
                 'fallbacks': [],
             }
         }, format='json')
         second = BrainClient()
 
         self.assertEqual(first.route_plan['primary']['key'], 'hermes-codex-luna')
-        self.assertEqual(second.route_plan['primary']['key'], 'openrouter-luna')
+        self.assertEqual(second.route_plan['primary']['key'], 'ollama-local-qwen')
         self.assertEqual(second.route_plan['fallbacks'], [])
 
 

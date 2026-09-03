@@ -15,9 +15,11 @@ from django.db.utils import OperationalError, ProgrammingError
 from django.utils.text import slugify
 
 from brain.models import CurationRouteOption, Setting
+from brain.provider_catalog import ProviderCatalogError, catalog_model_ids, get_provider_catalog
 
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 MAX_FALLBACKS = 8
+REASONING_LEVELS = tuple(value for value, _label in CurationRouteOption.Reasoning.choices)
 
 DEFAULT_ROUTE_OPTIONS = (
     {
@@ -25,18 +27,21 @@ DEFAULT_ROUTE_OPTIONS = (
         "label": "Hermes / Codex Luna",
         "provider": CurationRouteOption.Provider.HERMES_CODEX,
         "model": "gpt-5.6-luna",
+        "reasoning": CurationRouteOption.Reasoning.MAX,
     },
     {
         "key": "ollama-deepseek-flash",
         "label": "Ollama Cloud DeepSeek Flash",
         "provider": CurationRouteOption.Provider.OLLAMA_CLOUD,
         "model": "deepseek-v4-flash:0731",
+        "reasoning": CurationRouteOption.Reasoning.MAX,
     },
     {
-        "key": "openrouter-luna",
-        "label": "OpenRouter Luna",
-        "provider": CurationRouteOption.Provider.OPENROUTER,
-        "model": "openai/gpt-5.6-luna",
+        "key": "ollama-local-qwen",
+        "label": "PC Ollama Qwen3.8 27B",
+        "provider": CurationRouteOption.Provider.OLLAMA_LOCAL,
+        "model": "qwen3.8:latest",
+        "reasoning": CurationRouteOption.Reasoning.MAX,
     },
 )
 DEFAULT_PRIMARY = DEFAULT_ROUTE_OPTIONS[0]["key"]
@@ -54,6 +59,28 @@ def validate_model_id(value: Any) -> str:
     return model
 
 
+def validate_route_model(provider: Any, value: Any) -> str:
+    """Validate a model ID; cloud routes must come from the fetched catalog."""
+    model = validate_model_id(value)
+    if str(provider or '').strip() == CurationRouteOption.Provider.OLLAMA_LOCAL:
+        return model
+    try:
+        catalog = get_provider_catalog()
+    except ProviderCatalogError as exc:
+        raise ValueError(str(exc)) from exc
+    if model not in catalog_model_ids(catalog, str(provider or '').strip()):
+        raise ValueError('cloud provider models must be selected from the fetched catalog')
+    return model
+
+
+def validate_reasoning_level(value: Any) -> str:
+    """Validate the provider route's requested reasoning level."""
+    reasoning = str(value or CurationRouteOption.Reasoning.MAX).strip().lower()
+    if reasoning not in REASONING_LEVELS:
+        raise ValueError(f'reasoning must be one of: {", ".join(REASONING_LEVELS)}')
+    return reasoning
+
+
 def make_route_key(label: str, model: str) -> str:
     """Create a stable slug for a newly added route option."""
     key = slugify(label) or slugify(model.replace(":", "-"))
@@ -69,6 +96,7 @@ def option_payload(option: CurationRouteOption | dict[str, Any]) -> dict[str, An
             "provider": option["provider"],
             "provider_label": dict(CurationRouteOption.Provider.choices).get(option["provider"], option["provider"]),
             "model": option["model"],
+            "reasoning": option.get("reasoning", CurationRouteOption.Reasoning.MAX),
             "enabled": option.get("enabled", True),
             "built_in": option.get("built_in", True),
         }
@@ -78,6 +106,7 @@ def option_payload(option: CurationRouteOption | dict[str, Any]) -> dict[str, An
         "provider": option.provider,
         "provider_label": option.get_provider_display(),
         "model": option.model,
+        "reasoning": option.reasoning,
         "enabled": option.enabled,
         "built_in": option.built_in,
     }
@@ -175,9 +204,15 @@ def route_plan_request_payload() -> dict[str, Any]:
             "key": plan["primary"]["key"],
             "provider": plan["primary"]["provider"],
             "model": plan["primary"]["model"],
+            "reasoning": plan["primary"]["reasoning"],
         },
         "fallbacks": [
-            {"key": item["key"], "provider": item["provider"], "model": item["model"]}
+            {
+                "key": item["key"],
+                "provider": item["provider"],
+                "model": item["model"],
+                "reasoning": item["reasoning"],
+            }
             for item in plan["fallbacks"]
         ],
     }
