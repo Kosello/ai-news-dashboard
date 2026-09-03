@@ -20,7 +20,7 @@ import subprocess
 import urllib.request
 from pathlib import Path
 
-from brain.models import TTSProvider
+from brain.models import Setting, TTSProvider
 from brain.tts import (
     JETSON_FALLBACK_MODEL,
     JETSON_SSH_KNOWN_HOSTS,
@@ -32,6 +32,7 @@ from brain.tts import (
     PC_SSH_KEY,
     PC_USER,
     PC_HOST,
+    pc_is_available,
     TTSUnavailableError,
     _generate_jetson_speech,
     _generate_pc_profile_speech,
@@ -234,7 +235,12 @@ def scan_local_tts() -> dict[str, object]:
 def get_tts_plan() -> dict[str, object]:
     """Return the active primary/fallback TTS provider plan."""
     providers = _provider_map()
-    primary_key = os.environ.get('AKS_TTS_PRIMARY', DEFAULT_PRIMARY)
+    try:
+        primary_key = Setting.get('tts_primary_route').strip()
+    except Exception:  # noqa: BLE001 - a DB hiccup must never kill TTS routing
+        primary_key = ''
+    if not primary_key:
+        primary_key = os.environ.get('AKS_TTS_PRIMARY', DEFAULT_PRIMARY)
     primary = providers.get(primary_key)
     if primary is None or not primary.enabled:
         primary = providers.get(DEFAULT_PRIMARY)
@@ -243,7 +249,13 @@ def get_tts_plan() -> dict[str, object]:
     if primary is None:
         return {'primary': None, 'fallbacks': []}
 
-    fallback_keys = os.environ.get('AKS_TTS_FALLBACKS', ','.join(DEFAULT_FALLBACKS)).split(',')
+    try:
+        fallback_raw = Setting.get('tts_fallback_routes').strip()
+    except Exception:  # noqa: BLE001
+        fallback_raw = ''
+    if not fallback_raw:
+        fallback_raw = os.environ.get('AKS_TTS_FALLBACKS', ','.join(DEFAULT_FALLBACKS))
+    fallback_keys = fallback_raw.split(',')
     fallbacks = []
     seen = {primary.key}
     for key in fallback_keys:
@@ -394,6 +406,9 @@ def save_tts_selection(primary_key, fallback_keys):
         if provider is None or not provider.enabled:
             raise ValueError(f'fallback is not an enabled TTS provider: {key}')
 
+    Setting.set('tts_primary_route', primary_key)
+    Setting.set('tts_fallback_routes', ','.join(fallback_keys))
+    # Same-process fast path; the persisted Setting is what the worker reads.
     os.environ['AKS_TTS_PRIMARY'] = primary_key
     os.environ['AKS_TTS_FALLBACKS'] = ','.join(fallback_keys)
     return get_tts_settings()

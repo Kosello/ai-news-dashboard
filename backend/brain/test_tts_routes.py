@@ -4,7 +4,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 
 from brain.tts import (
     DAILY_MODEL,
@@ -91,7 +91,15 @@ class BoundedProcessTests(SimpleTestCase):
         self.assertEqual(process.wait.call_args_list, [call(timeout=5), call(timeout=5)])
 
 
-class EllaRoutingTests(SimpleTestCase):
+class EllaRoutingTests(TestCase):
+    def setUp(self):
+        # These tests exercise the LEGACY Ella fallback routing, which only
+        # runs when no TTS provider plan is available. Disable the seeded
+        # providers so generate_speech falls through to the legacy session
+        # and the mocked Ella functions take effect (no real SSH calls).
+        from brain.models import TTSProvider
+        TTSProvider.objects.all().delete()
+
     @patch('brain.tts._generate_pc_profile_speech')
     @patch('brain.tts._generate_jetson_speech')
     @patch('brain.tts.pc_is_available', return_value=True)

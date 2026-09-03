@@ -720,12 +720,107 @@ class TTSRoutingSession:
                 pass
 
 
+class ProviderPlanSession:
+    """One decision lifecycle across the persisted provider plan.
+
+    Briefing chunks dispatch through the TTSProvider plan (kokoro, Ella,
+    or user-added engines) so the settings the user saves in the UI are
+    the engines the briefing worker actually uses.  WOL semantics match
+    the legacy session: a session that wakes the PC shuts it down on close.
+    """
+
+    def __init__(self, timeout: int = GENERATION_TIMEOUT, prefer_host: str = 'auto'):
+        from brain import tts_routing
+        self._routing = tts_routing
+        self.default_timeout = timeout
+        self.route = ""
+        self.pc_woken_by_job = False
+        self._closed = False
+        try:
+            self.pc_was_online = bool(tts_routing.pc_is_available())
+        except Exception:  # noqa: BLE001 - reachability probe must never kill a job
+            self.pc_was_online = False
+        self._prefer_host = (prefer_host or 'auto').strip().lower()
+        plan = tts_routing.get_tts_plan()
+        providers = [plan['primary'], *plan['fallbacks']]
+        self._providers = [p for p in providers if p is not None]
+
+    def _is_pc(self, provider) -> bool:
+        return str(getattr(provider, 'host', '') or '') == PC_HOST
+
+    def _is_jetson(self, provider) -> bool:
+        return str(getattr(provider, 'host', '') or '') == JETSON_HOST
+
+    def _ordered(self):
+        """Plan order, grouped by the host policy for this session."""
+        if self._prefer_host == 'jetson':
+            return sorted(self._providers, key=lambda p: 0 if self._is_jetson(p) else 1)
+        if self._prefer_host == 'pc':
+            return sorted(self._providers, key=lambda p: 0 if self._is_pc(p) else 1)
+        return sorted(self._providers, key=lambda p: 0 if (self.pc_was_online and self._is_pc(p)) else 1)
+
+    def _wake_pc_once(self) -> bool:
+        if self.pc_was_online or self.pc_woken_by_job:
+            return True
+        if not PI_CONTROL_TOKEN:
+            return False
+        wake_pc()
+        self.pc_woken_by_job = True
+        return _wait_for_pc()
+
+    def generate(
+        self,
+        text: str,
+        output: Path,
+        *,
+        timeout: int | None = None,
+        seed: int | None = None,
+    ) -> dict[str, object]:
+        timeout = int(timeout or self.default_timeout)
+        errors = []
+        for provider in self._ordered():
+            if self._is_pc(provider) and not (self.pc_was_online or self.pc_woken_by_job):
+                if not self._wake_pc_once():
+                    errors.append(f'{provider.key}: PC unreachable')
+                    continue
+            try:
+                info = self._routing._dispatch(provider, text, output, timeout, seed=seed)
+            except (TTSUnavailableError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+                errors.append(f'{provider.key}: {exc}')
+                continue
+            payload = dict(info)
+            payload['route'] = provider.key
+            payload['pc_was_online'] = self.pc_was_online
+            payload.setdefault('pc_woken_by_job', self.pc_woken_by_job)
+            self.route = provider.key
+            return payload
+        raise TTSUnavailableError('All TTS providers failed: ' + '; '.join(errors))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.pc_woken_by_job:
+            try:
+                shutdown_pc()
+            except Exception:  # noqa: BLE001 - do not mask TTS outcome
+                pass
+
+
 def open_briefing_tts_session(
     model: str = DAILY_MODEL,
     timeout: int = GENERATION_TIMEOUT,
     prefer_host: str = 'auto',
-) -> TTSRoutingSession:
-    """Open one route decision for a multi-chunk daily briefing."""
+):
+    """Open one route decision for a multi-chunk briefing.
+
+    Dispatches through the persisted provider plan (the selection the
+    briefing worker can see) whenever any provider is enabled; keeps the
+    legacy Ella session only for pre-migration deployments with none.
+    """
+    if _provider_plan_available():
+        from brain import tts_routing  # late import: avoid module cycle
+        return ProviderPlanSession(timeout=timeout, prefer_host=prefer_host)
     return TTSRoutingSession(model, timeout, prefer_host=prefer_host)
 
 

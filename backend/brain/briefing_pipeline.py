@@ -437,9 +437,10 @@ def _publish(job_id, worker_id: str) -> BriefingJob:
                     raise BriefingJobCancelled("Briefing job was cancelled")
                 if locked.status != BriefingJob.Status.RUNNING or locked.worker_id != worker_id:
                     raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
+                from brain.briefing_jobs import briefing_length_label
                 summary = VoiceSummary.objects.create(
                     kind=VoiceSummary.Kind.DAILY,
-                    title=f"Briefing · around {locked.requested_minutes} min · {timezone.localdate().isoformat()}",
+                        title=f"Briefing · {briefing_length_label(locked.requested_minutes)} · {timezone.localdate().isoformat()}",
                     script=locked.script,
                     audio=final_relative,
                     duration_seconds=float(metadata["duration_seconds"]),
