@@ -24,7 +24,7 @@ export function audioSummaryTrack(summary) {
   return {
     id,
     kind,
-    title: summary.title || (kind === 'daily' ? 'Today’s briefing' : kind === 'custom' ? 'Custom briefing' : 'Story summary'),
+    title: summary.title || (kind === 'daily' ? 'Today’s briefing' : kind === 'custom' ? (summary.deep_dive ? 'Deep dive' : 'Custom briefing') : 'Story summary'),
     ...(kind === 'story' ? { subtitle: summary.story_title || '', storyId } : {}),
     url: summary.audio_url,
     durationSeconds: Number(summary.duration_seconds) || 0,

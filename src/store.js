@@ -440,13 +440,13 @@ export const useStore = create((set, get) => ({
     }
   },
 
-  generateCustom: async () => {
+  generateCustom: async (deep = false) => {
     if (get().voiceGenerating) return null
     const basket = get().basket
     if (!basket.length) return null
     set({ voiceGenerating: true, voiceError: null })
     try {
-      const generated = await generateCustomVoice(basket)
+      const generated = await generateCustomVoice(basket, deep)
       set((state) => ({
         activeBriefingJob: generated,
         briefingJobs: [generated, ...state.briefingJobs.filter((job) => String(job.id) !== String(generated.id))],

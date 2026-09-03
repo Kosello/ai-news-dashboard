@@ -281,7 +281,8 @@ export default function App() {
         voiceGenerating={voiceGenerating}
         onRemove={toggleBasket}
         onClear={clearBasket}
-        onGenerate={generateCustom}
+        onGenerate={() => generateCustom(false)}
+        onGenerateDeep={() => generateCustom(true)}
       />
     </AppShell>
   )

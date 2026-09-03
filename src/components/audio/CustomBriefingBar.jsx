@@ -1,6 +1,6 @@
 import { createPortal } from 'react-dom'
 
-export function CustomBriefingBar({ basket, stories, voiceGenerating, onRemove, onClear, onGenerate }) {
+export function CustomBriefingBar({ basket, stories, voiceGenerating, onRemove, onClear, onGenerate, onGenerateDeep }) {
   if (typeof document === 'undefined') return null
   if (!basket.length) return null
 
@@ -24,7 +24,10 @@ export function CustomBriefingBar({ basket, stories, voiceGenerating, onRemove, 
         <div className="custom-briefing-bar__actions">
           <button type="button" className="custom-briefing-bar__clear" onClick={onClear}>Clear</button>
           <button type="button" className="custom-briefing-bar__generate" onClick={onGenerate} disabled={voiceGenerating}>
-            {voiceGenerating ? 'Generating…' : 'Generate custom briefing'}
+            {voiceGenerating ? 'Generating…' : 'Generate briefing'}
+          </button>
+          <button type="button" className="custom-briefing-bar__generate" onClick={onGenerateDeep} disabled={voiceGenerating}>
+            {voiceGenerating ? 'Generating…' : 'Generate deep dive'}
           </button>
         </div>
       </div>

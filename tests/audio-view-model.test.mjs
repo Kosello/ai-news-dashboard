@@ -130,3 +130,15 @@ test('audioSummaryTrack labels a custom summary without a title as Custom briefi
   assert.equal(track.title, 'Custom briefing')
   assert.equal(track.id, 'custom-12')
 })
+
+test('audioSummaryTrack labels a deep-dive custom summary without a title as Deep dive', () => {
+  const track = audioSummaryTrack({
+    id: 13,
+    kind: 'custom',
+    deep_dive: true,
+    audio_url: '/media/voice/deep.wav',
+  })
+  assert.equal(track.kind, 'custom')
+  assert.equal(track.title, 'Deep dive')
+  assert.equal(track.id, 'custom-13')
+})
