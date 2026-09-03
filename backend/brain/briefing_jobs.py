@@ -323,6 +323,59 @@ def create_or_reuse_job(minutes: int, refresh: bool = True, kind: str = Briefing
 
 
 @_retry_sqlite_locks
+def create_or_reuse_custom_job(story_ids, refresh: bool = False) -> tuple[BriefingJob, bool]:
+    """Create a queued custom job for the exact given stories, idempotently.
+
+    ``story_ids`` must be a non-empty list of at most 16 story ids. The job
+    never refreshes the feed and never auto-selects stories: composition uses
+    exactly the persisted ``selected_story_ids``.
+    """
+    story_ids = list(story_ids or [])
+    if not story_ids:
+        raise ValueError("story_ids must be a non-empty list")
+    if len(story_ids) > 16:
+        raise ValueError("story_ids must contain at most 16 stories")
+    sorted_ids = sorted(int(sid) for sid in story_ids)
+    key = hashlib.sha256(
+        f"{BriefingJob.Kind.CUSTOM}:stories={sorted_ids}".encode("utf-8")
+    ).hexdigest()
+    prefer_host = str(getattr(django_settings, "BRIEFING_TTS_PREFER_HOST", "auto")).strip().lower() or "auto"
+
+    with transaction.atomic():
+        existing = (
+            BriefingJob.objects.select_for_update()
+            .filter(idempotency_key=key, status__in=ACTIVE_STATUSES)
+            .order_by("requested_at", "id")
+            .first()
+        )
+        if existing:
+            return existing, True
+        try:
+            with transaction.atomic():
+                job = BriefingJob.objects.create(
+                    kind=BriefingJob.Kind.CUSTOM,
+                    requested_minutes=15,
+                    refresh=bool(refresh),
+                    idempotency_key=key,
+                    selected_story_ids=story_ids,
+                    tts_prefer_host=prefer_host,
+                    status=BriefingJob.Status.QUEUED,
+                    stage=BriefingJob.Stage.QUEUED,
+                )
+        except IntegrityError:
+            existing = (
+                BriefingJob.objects.filter(idempotency_key=key, status__in=ACTIVE_STATUSES)
+                .order_by("requested_at", "id")
+                .first()
+            )
+            if existing:
+                return existing, True
+            raise
+        _append_job_event_locked(job, "queued", "Custom briefing request queued")
+        return job, False
+
+
+@_retry_sqlite_locks
 def recover_stale_jobs(stale_after: timedelta = DEFAULT_STALE_AFTER) -> int:
     """Return genuinely abandoned running work to the retry queue.
 

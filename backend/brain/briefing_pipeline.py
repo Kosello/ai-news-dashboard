@@ -31,7 +31,7 @@ from brain.briefing_jobs import (
     _with_sqlite_lock_retry,
 )
 from brain.job_errors import classify_job_error, diagnose_job_error, sanitize_error_details
-from brain.models import BriefingChunk, BriefingJob, VoiceSummary
+from brain.models import BriefingChunk, BriefingJob, Story, VoiceSummary
 from brain.tts import (
     DAILY_MODEL,
     MAX_WAV_BYTES,
@@ -48,7 +48,7 @@ def resolve_tts_prefer_host(job) -> str:
     if stored:
         return stored
     return getattr(settings, "BRIEFING_TTS_PREFER_HOST", "auto")
-from brain.voice import compose_daily_script
+from brain.voice import compose_custom_script, compose_daily_script
 from ingest.content_worker import content_status_for_run
 from ingest.pipeline import run_ingest
 
@@ -555,22 +555,42 @@ def execute_briefing_job(job_id, worker_id: str) -> BriefingJob:
         _ensure_content_ready(job_id, worker_id)
         job = _ensure_owned(job_id, worker_id)
         if not job.script:
-            _stage(
-                job_id, worker_id, BriefingJob.Stage.SELECTING, "selecting",
-                "Selecting fresh stories not used by the previous briefing",
-            )
-            _stage(
-                job_id, worker_id, BriefingJob.Stage.COMPOSING, "composing",
-                "Composing spoken briefing script",
-            )
-            script, stories = compose_daily_script(minutes=job.requested_minutes)
-            _stage(
-                job_id, worker_id, BriefingJob.Stage.TTS_PLANNING, "composed",
-                "Spoken briefing script stored",
-                script=script,
-                selected_story_ids=[story.pk for story in stories],
-                voice_profile=DAILY_MODEL,
-            )
+            if job.kind == BriefingJob.Kind.CUSTOM:
+                # Custom jobs never refresh, auto-select, or run the daily
+                # composer: they compose from exactly the persisted story ids.
+                _stage(
+                    job_id, worker_id, BriefingJob.Stage.COMPOSING, "composing",
+                    "Composing custom spoken briefing script",
+                )
+                story_ids = list(job.selected_story_ids or [])
+                stories = list(Story.objects.filter(pk__in=story_ids))
+                by_id = {story.pk: story for story in stories}
+                stories = [by_id[sid] for sid in story_ids if sid in by_id]
+                script = compose_custom_script(stories)
+                _stage(
+                    job_id, worker_id, BriefingJob.Stage.TTS_PLANNING, "composed",
+                    "Custom spoken briefing script stored",
+                    script=script,
+                    selected_story_ids=story_ids,
+                    voice_profile=DAILY_MODEL,
+                )
+            else:
+                _stage(
+                    job_id, worker_id, BriefingJob.Stage.SELECTING, "selecting",
+                    "Selecting fresh stories not used by the previous briefing",
+                )
+                _stage(
+                    job_id, worker_id, BriefingJob.Stage.COMPOSING, "composing",
+                    "Composing spoken briefing script",
+                )
+                script, stories = compose_daily_script(minutes=job.requested_minutes)
+                _stage(
+                    job_id, worker_id, BriefingJob.Stage.TTS_PLANNING, "composed",
+                    "Spoken briefing script stored",
+                    script=script,
+                    selected_story_ids=[story.pk for story in stories],
+                    voice_profile=DAILY_MODEL,
+                )
 
         _ensure_owned(job_id, worker_id)
         chunks = _plan_chunks(job_id, worker_id)

@@ -411,3 +411,61 @@ class BriefingRoutingTests(TestCase):
         job, reused = create_or_reuse_job(15, refresh=True, kind="daily")
         self.assertFalse(reused)
         self.assertEqual(job.tts_prefer_host, "jetson")
+
+
+class CustomJobCreationTests(TestCase):
+    def test_create_custom_job_persists_kind_and_selected_story_ids(self):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        job, reused = create_or_reuse_custom_job([10, 20, 30])
+        self.assertFalse(reused)
+        self.assertEqual(job.kind, BriefingJob.Kind.CUSTOM)
+        self.assertEqual(job.requested_minutes, 15)
+        self.assertFalse(job.refresh)
+        self.assertEqual(job.selected_story_ids, [10, 20, 30])
+        self.assertEqual(job.status, BriefingJob.Status.QUEUED)
+
+    def test_create_custom_job_reuses_equivalent_active_job(self):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        first, _ = create_or_reuse_custom_job([1, 2, 3])
+        second, reused = create_or_reuse_custom_job([3, 2, 1])
+        self.assertTrue(reused)
+        self.assertEqual(first.pk, second.pk)
+        self.assertEqual(BriefingJob.objects.count(), 1)
+
+    def test_create_custom_job_rejects_empty_or_too_many_stories(self):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        with self.assertRaises(ValueError):
+            create_or_reuse_custom_job([])
+        with self.assertRaises(ValueError):
+            create_or_reuse_custom_job(list(range(17)))
+
+
+class CustomJobPipelineTests(TestCase):
+    def test_custom_job_composes_from_given_ids_and_skips_daily_composer(self):
+        from brain.briefing_jobs import claim_next_job, create_or_reuse_custom_job
+        from brain.briefing_pipeline import execute_briefing_job
+        from brain.models import Story
+        now = timezone.now()
+        stories = [
+            Story.objects.create(
+                title=f'Custom story {index}', summary=f'Summary {index}.',
+                category='news', importance=0.5, decay='medium', published_at=now,
+            )
+            for index in range(3)
+        ]
+        create_or_reuse_custom_job([s.pk for s in stories])
+        job = claim_next_job('worker-custom')
+        self.assertIsNotNone(job)
+        with patch('brain.briefing_pipeline.compose_custom_script', return_value='Custom script') as custom, \
+             patch('brain.briefing_pipeline.compose_daily_script', side_effect=AssertionError('daily composer must not run for custom jobs')) as daily, \
+             patch('brain.briefing_pipeline._plan_chunks', return_value=[]), \
+             patch('brain.briefing_pipeline.open_briefing_tts_session'), \
+             patch('brain.briefing_pipeline._publish', return_value=job):
+            execute_briefing_job(job.pk, 'worker-custom')
+        custom.assert_called_once()
+        daily.assert_not_called()
+        passed_stories = custom.call_args.args[0]
+        self.assertEqual([s.pk for s in passed_stories], [s.pk for s in stories])
+        job.refresh_from_db()
+        self.assertEqual(job.script, 'Custom script')
+        self.assertEqual(job.selected_story_ids, [s.pk for s in stories])
