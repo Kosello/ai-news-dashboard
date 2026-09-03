@@ -12,6 +12,7 @@ from brain.views import (
     briefing_job_resume_view,
     briefing_job_retry_view,
     health_view,
+    media_range_view,
     briefing_jobs_view,
     ingest_run,
     ingest_run_detail,
@@ -54,6 +55,14 @@ urlpatterns = [
     path('api/voice/story/<int:pk>/', voice_story_view, name='voice-story'),
 ]
 
-# Serve AI-generated thumbnails in development
+# Serve AI-generated thumbnails/media with Range support so browsers can
+# stream large audio. (Production nginx aliases /media/ from disk and serves
+# it directly, so this Django route only handles dev and other non-nginx
+# deployments; it is registered unconditionally so it works under tests.)
+urlpatterns += [
+    path('media/<path:path>', media_range_view, name='media-range'),
+]
+
+# Serve AI-generated thumbnails in development (no Range, but images)
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

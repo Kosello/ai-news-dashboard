@@ -7,6 +7,7 @@ import threading
 from django.db.models import Q
 from datetime import timedelta
 from django.utils import timezone
+from django.conf import settings
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
@@ -888,3 +889,90 @@ def ingest_run_detail(request, pk):
         'finished_at': run.finished_at.isoformat() if run.finished_at else None,
         'errors': run.errors,
     })
+
+
+def media_range_view(request, path):
+    """Serve MEDIA_ROOT files with HTTP Range support (single-range only).
+
+    Production nginx aliases /media/ straight from disk and therefore honors
+    Range (206) so the browser streams large audio. The Django development
+    static() handler does NOT support Range and dumps the whole file as one
+    200 - browsers then refuse long briefings (~41 MB WAV) with "audio could
+    not be loaded". This view reproduces nginx behaviour for the dev stack and
+    for any deployment that routes /media/ through Django.
+
+    Supported: bytes=START-END, bytes=START-, bytes=-N. Multi-range (comma)
+    is not needed by <audio> and falls back to a full 200.
+    """
+    import os
+    from django.http import FileResponse, HttpResponse
+    from django.utils.http import http_date
+
+    safe = os.path.normpath(path)
+    if safe.startswith(("..", "/")) or ".." in safe.split("/"):
+        return HttpResponse(status=404)
+    full = os.path.realpath(os.path.join(settings.MEDIA_ROOT, safe))
+    root = os.path.realpath(settings.MEDIA_ROOT)
+    if not full.startswith(root) or not os.path.isfile(full):
+        return HttpResponse(status=404)
+
+    size = os.path.getsize(full)
+    rng = request.META.get("HTTP_RANGE")
+    content_type = "audio/wav" if safe.endswith(".wav") else "application/octet-stream"
+
+    def headers(start, end, status, content_len):
+        resp = HttpResponse(status=status, content_type=content_type)
+        resp["Accept-Ranges"] = "bytes"
+        resp["Content-Length"] = str(content_len)
+        resp["Content-Range"] = f"bytes {start}-{end}/{size}"
+        resp["Last-Modified"] = http_date(os.path.getmtime(full))
+        resp["Content-Disposition"] = f'inline; filename="{os.path.basename(full)}"'
+        return resp
+
+    if not rng:
+        resp = headers(0, size - 1, 200, size)
+        with open(full, "rb") as f:
+            resp.content = f.read()
+        return resp
+
+    # bytes range, single-form only
+    if not rng.startswith("bytes=") or "," in rng:
+        resp = headers(0, size - 1, 200, size)
+        with open(full, "rb") as f:
+            resp.content = f.read()
+        return resp
+    spec = rng[len("bytes="):].strip()
+    if "-" not in spec:
+        return HttpResponse(status=400)
+    start_s, end_s = spec.split("-", 1)
+    try:
+        if start_s == "":
+            # suffix range: last N bytes
+            n = int(end_s)
+            if n <= 0:
+                return HttpResponse(status=416, content_type=content_type)
+            start = max(0, size - n)
+            end = size - 1
+        else:
+            start = int(start_s)
+            if end_s == "":
+                end = size - 1
+            else:
+                end = int(end_s)
+    except ValueError:
+        return HttpResponse(status=400)
+
+    if start >= size or start > end:
+        resp = HttpResponse(status=416, content_type=content_type)
+        resp["Content-Range"] = f"bytes */{size}"
+        resp["Accept-Ranges"] = "bytes"
+        return resp
+
+    end = min(end, size - 1)
+    length = end - start + 1
+    resp = headers(start, end, 206, length)
+    with open(full, "rb") as f:
+        f.seek(start)
+        resp.content = f.read(length)
+    return resp
+
