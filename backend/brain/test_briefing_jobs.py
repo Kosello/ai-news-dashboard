@@ -105,6 +105,38 @@ class BriefingJobModelTests(TestCase):
         self.assertEqual(job.kind, 'custom')
         self.assertEqual(job.selected_story_ids, [1, 2, 3])
 
+    def test_deep_dive_flag_defaults_false_on_job_and_voice_summary(self):
+        job = BriefingJob.objects.create(
+            kind=BriefingJob.Kind.CUSTOM,
+            requested_minutes=15,
+            idempotency_key='deep-default',
+            selected_story_ids=[1, 2, 3],
+        )
+        self.assertFalse(job.deep_dive)
+        summary = VoiceSummary.objects.create(
+            kind=VoiceSummary.Kind.CUSTOM,
+            title='Custom briefing',
+            script='hello world',
+        )
+        self.assertFalse(summary.deep_dive)
+
+    def test_deep_dive_flag_can_be_set_on_job_and_voice_summary(self):
+        job = BriefingJob.objects.create(
+            kind=BriefingJob.Kind.CUSTOM,
+            requested_minutes=15,
+            idempotency_key='deep-set',
+            selected_story_ids=[1, 2, 3],
+            deep_dive=True,
+        )
+        self.assertTrue(job.deep_dive)
+        summary = VoiceSummary.objects.create(
+            kind=VoiceSummary.Kind.CUSTOM,
+            title='Deep dive',
+            script='hello world',
+            deep_dive=True,
+        )
+        self.assertTrue(summary.deep_dive)
+
     def test_stage_enum_exposes_explicit_resumable_pipeline_stages(self):
         stages = {choice.value for choice in BriefingJob.Stage}
         self.assertTrue({

@@ -493,6 +493,7 @@ class VoiceSummary(TimeStampedModel):
     duration_seconds = models.FloatField(default=0.0)
     model = models.CharField(max_length=64, blank=True, default='')
     story_ids = models.JSONField(default=list, blank=True)
+    deep_dive = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['-created_at']
@@ -547,6 +548,7 @@ class BriefingJob(models.Model):
         choices=RequestedMinutes.choices, default=RequestedMinutes.FIFTEEN
     )
     refresh = models.BooleanField(default=True)
+    deep_dive = models.BooleanField(default=False)
     ingest_run = models.ForeignKey(
         'IngestRun', null=True, blank=True, on_delete=models.SET_NULL, related_name='briefing_jobs'
     )
