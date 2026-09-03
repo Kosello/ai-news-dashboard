@@ -66,6 +66,23 @@ class BriefingContentFailed(RuntimeError):
     """The run-scoped moderation/publication path failed permanently."""
 
 
+def _has_published_fallback() -> bool:
+    """True when enough already-published stories exist to compose a fallback
+    briefing, even if this job's own fresh run is not ready yet.
+
+    Falls back to recently-published stories (the same 48h window and interest
+    ranking compose_daily_script uses via _candidate_stories) so a briefing
+    never times out empty when prior info is available (user req 2026-09-03).
+    """
+    try:
+        from brain.voice import _candidate_stories
+        return len(_candidate_stories()) > 0
+    except Exception:
+        # If we cannot determine fallback availability, err on the side of
+        # deferring rather than composing blind.
+        return False
+
+
 def _ensure_content_ready(job_id, worker_id: str):
     """Defer composition until this job's refresh has settled."""
     job = require_active_job(job_id, worker_id)
@@ -85,6 +102,13 @@ def _ensure_content_ready(job_id, worker_id: str):
         return job
     deadline = job.content_deadline_at
     if deadline and timezone.now() >= deadline:
+        if _has_published_fallback():
+            # Fresh content for this run isn't ready in time, but there IS
+            # already-published information to brief on. Fall through to
+            # composition, which reuses published stories (going deeper into
+            # those topics) ranked by the user's interest profile. Never time
+            # out empty when prior info is available (user req 2026-09-03).
+            return job
         raise BriefingContentFailed(
             f"Moderation timed out for ingest run {job.ingest_run_id}: "
             f"{status['pending']} pending, {status['reviewing']} reviewing, "
