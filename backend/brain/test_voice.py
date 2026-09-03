@@ -95,12 +95,14 @@ class DailyPromptTests(TestCase):
 
             def chat_json(self, system, user, **kwargs):
                 self.user_prompt = user
-                return {'script': 'A clear spoken briefing with enough detail.'}
+                # Short (minutes=2) briefing: >=180 words so the under-gen guard passes
+                words = ('A clear spoken briefing with enough detail. ' * 45).strip()
+                return {'script': 'The briefing begins here. ' + words + ' And that concludes it.'}
 
         brain = RecordingBrain()
-        script, stories = compose_daily_script(brain)
-        self.assertEqual(len(stories), 4)
-        self.assertEqual(script, 'A clear spoken briefing with enough detail.')
+        script, stories = compose_daily_script(brain, minutes=2)
+        self.assertEqual(len(stories), 3)  # Short profile caps at its story_limit
+        self.assertTrue(script.startswith('The briefing begins here.'))
         self.assertIn('two-to-three-minute', brain.user_prompt)
 
     def test_briefing_options_highlight_dense_feed(self):
@@ -125,6 +127,23 @@ class DailyPromptTests(TestCase):
         self.assertNotIn(previous.pk, {story.pk for story in selected})
         self.assertTrue({story.pk for story in fresh}.issubset({story.pk for story in selected}))
 
+    def test_compose_daily_script_rejects_too_short_script(self):
+        """A Long briefing that collapses to only its closing paragraph must
+        not be published as a single-chunk audio clip (regression: 'only the
+        last chunk was delivered'). It must fail loudly instead."""
+        now = timezone.now()
+        for index in range(10):
+            make_story(f'Story {index}', now - timedelta(hours=index + 1))
+
+        class StubBrain:
+            def chat_json(self, system, user, **kwargs):
+                return {'script': 'So that is your briefing for today. '
+                                  'The story this week is defined by capability. '
+                                  'Thank you for listening, and I will be back soon.'}
+
+        from brain.client import BrainError
+        with self.assertRaises(BrainError):
+            compose_daily_script(StubBrain(), minutes=15)
 
 class PCPreferenceTests(TestCase):
     @patch('brain.tts.PI_CONTROL_TOKEN', 'configured')

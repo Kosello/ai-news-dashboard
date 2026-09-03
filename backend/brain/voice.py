@@ -191,6 +191,15 @@ def compose_daily_script(brain=None, minutes=15):
         stage='voice_daily',
         target_words=profile['max_words'],
     )
+    # Guard against under-generation (regression: a Long briefing collapsed to
+    # a single closing paragraph and was published as one chunk / 'only the
+    # last chunk was delivered'). If the model returns a stub below this
+    # length's minimum, fail loudly instead of publishing a short clip.
+    if len(script.split()) < profile['min_words']:
+        raise BrainError(
+            f'Composed briefing script is too short for {profile["label"]}: '
+            f'{len(script.split())} words < {profile["min_words"]} minimum'
+        )
     if len(script) > DAILY_MAX_CHARS:
         script = script[:DAILY_MAX_CHARS]
     return script, stories
