@@ -32,6 +32,8 @@ export function StoryReader({
   onRegenerateAudio,
   audioTrackId,
   audioPlaying,
+  inBasket = false,
+  onToggleBasket,
 }) {
   const [evidenceOpen, setEvidenceOpen] = useState(false)
   const signal = signalLabel(story)
@@ -55,6 +57,7 @@ export function StoryReader({
         <header className="reader-header">
           <button type="button" className="back-button" onClick={onClose}><span aria-hidden="true">←</span> {ORIGIN_LABELS[originView] || ORIGIN_LABELS['for-you']}</button>
           <div className="reader-header__actions">
+            {onToggleBasket && <button type="button" className={`basket-toggle ${inBasket ? 'is-active' : ''}`} onClick={() => onToggleBasket(story)} aria-pressed={inBasket}>{inBasket ? '✓ Basketed' : '＋ Basket'}</button>}
             <button type="button" className={`icon-button ${isSaved ? 'is-active' : ''}`} onClick={() => onSave(story)} aria-label={isSaved ? 'Remove from library' : 'Save story'}>{isSaved ? '★' : '☆'}</button>
             <button type="button" className="icon-button" onClick={() => onFeedback(story)} aria-label="Give feedback">•••</button>
           </div>

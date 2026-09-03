@@ -4,6 +4,7 @@ import { AppShell } from './components/shell/AppShell'
 import { WhyThisSheet } from './components/evidence/WhyThisSheet'
 import { FeedbackMenu } from './components/feedback/FeedbackMenu'
 import { StoryReader } from './components/stories/StoryReader'
+import { CustomBriefingBar } from './components/audio/CustomBriefingBar'
 import { dailyAudioTrack, storyAudioTrack } from './viewModels/audio'
 import {
   BriefingView,
@@ -65,6 +66,10 @@ export default function App() {
   const vote = useStore((state) => state.vote)
   const updateInterests = useStore((state) => state.updateInterests)
   const generateVoice = useStore((state) => state.generateVoice)
+  const basket = useStore((state) => state.basket)
+  const toggleBasket = useStore((state) => state.toggleBasket)
+  const clearBasket = useStore((state) => state.clearBasket)
+  const generateCustom = useStore((state) => state.generateCustom)
   const {
     currentTrack,
     isPlaying: audioPlaying,
@@ -215,14 +220,18 @@ export default function App() {
   }
 
   const renderView = () => {
+    const basketProps = {
+      onToggleBasket: toggleBasket,
+      inBasket: (story) => basket.includes(story.id),
+    }
     if (activeView === 'explore') {
-      return <ExploreView stories={stories} onOpenStory={openStory} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onSave={toggleSaved} savedIds={savedIds} />
+      return <ExploreView stories={stories} onOpenStory={openStory} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onSave={toggleSaved} savedIds={savedIds} {...basketProps} />
     }
     if (activeView === 'briefing') {
       return <BriefingView stories={stories} voice={voice} voiceGenerating={voiceGenerating} onPlayAudio={playBriefing} onOpenStory={openStory} audioTrackId={currentTrack?.id} audioPlaying={audioPlaying} />
     }
     if (activeView === 'library') {
-      return <LibraryView stories={stories} savedIds={savedIds} onOpenStory={openStory} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onSave={toggleSaved} />
+      return <LibraryView stories={stories} savedIds={savedIds} onOpenStory={openStory} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onSave={toggleSaved} {...basketProps} />
     }
     if (activeView === 'you') {
       return <YouView interests={interests} interestMessage={interestMessage} onTeach={handleTeach} onOpenSettings={() => navigate('system')} />
@@ -253,6 +262,7 @@ export default function App() {
           onRetry={loadStories}
           savedIds={savedIds}
           isSaved={(story) => savedIds.has(String(story.id))}
+          {...basketProps}
         />
       </>
     )
@@ -262,9 +272,17 @@ export default function App() {
     <AppShell activeView={activeView} onNavigate={navigate} queueCount={queueCount}>
       {renderView()}
       {feedbackNotice && <div className="feedback-notice" role="status"><span>✓</span>{feedbackNotice}<button type="button" onClick={() => setFeedbackNotice('')}>Dismiss</button></div>}
-      {activeStory && <StoryReader story={activeStory} originView={readerOrigin} isSaved={savedIds.has(String(activeStory.id))} onClose={closeStory} onSave={toggleSaved} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onOpenStory={openStory} voice={voice} voiceGenerating={voiceGenerating} onPlayAudio={playStoryAudio} onRegenerateAudio={regenerateStoryAudio} audioTrackId={currentTrack?.id} audioPlaying={audioPlaying} />}
+      {activeStory && <StoryReader story={activeStory} originView={readerOrigin} isSaved={savedIds.has(String(activeStory.id))} onClose={closeStory} onSave={toggleSaved} onWhyThis={setWhyStory} onFeedback={setFeedbackStory} onOpenStory={openStory} voice={voice} voiceGenerating={voiceGenerating} onPlayAudio={playStoryAudio} onRegenerateAudio={regenerateStoryAudio} audioTrackId={currentTrack?.id} audioPlaying={audioPlaying} inBasket={basket.includes(activeStory.id)} onToggleBasket={toggleBasket} />}
       {whyStory && <WhyThisSheet story={whyStory} onClose={() => setWhyStory(null)} />}
       {feedbackStory && <FeedbackMenu story={feedbackStory} onSelect={selectFeedback} onClose={() => setFeedbackStory(null)} />}
+      <CustomBriefingBar
+        basket={basket}
+        stories={stories}
+        voiceGenerating={voiceGenerating}
+        onRemove={toggleBasket}
+        onClear={clearBasket}
+        onGenerate={generateCustom}
+      />
     </AppShell>
   )
 }
