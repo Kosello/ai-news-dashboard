@@ -100,3 +100,33 @@ test('audioSummaryTrack normalizes archive rows and skips rows without audio', (
     },
   ])
 })
+
+test('audioSummaryTrack classifies a custom summary as a playable custom track', () => {
+  assert.deepEqual(audioSummaryTrack({
+    id: 11,
+    kind: 'custom',
+    title: 'My picks',
+    audio_url: '/media/voice/custom.wav',
+    duration_seconds: 120,
+    model: 'local-tts',
+    story_ids: [7, 8],
+  }), {
+    id: 'custom-11',
+    kind: 'custom',
+    title: 'My picks',
+    url: '/media/voice/custom.wav',
+    durationSeconds: 120,
+    model: 'local-tts',
+  })
+})
+
+test('audioSummaryTrack labels a custom summary without a title as Custom briefing', () => {
+  const track = audioSummaryTrack({
+    id: 12,
+    kind: 'custom',
+    audio_url: '/media/voice/custom2.wav',
+  })
+  assert.equal(track.kind, 'custom')
+  assert.equal(track.title, 'Custom briefing')
+  assert.equal(track.id, 'custom-12')
+})

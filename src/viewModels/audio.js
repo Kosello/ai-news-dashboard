@@ -15,16 +15,16 @@ export function formatAudioDate(value) {
 
 export function audioSummaryTrack(summary) {
   if (!summary?.audio_url) return null
-  const kind = summary.kind === 'story' ? 'story' : 'daily'
+  const kind = summary.kind === 'story' ? 'story' : summary.kind === 'custom' ? 'custom' : 'daily'
   const storyId = summary.story_id ?? summary.story_ids?.[0] ?? null
   const id = kind === 'story'
     ? `story-${storyId ?? 'unknown'}-${summary.id ?? 'latest'}`
-    : `daily-${summary.id ?? 'latest'}`
+    : `${kind}-${summary.id ?? 'latest'}`
 
   return {
     id,
     kind,
-    title: summary.title || (kind === 'daily' ? 'Today’s briefing' : 'Story summary'),
+    title: summary.title || (kind === 'daily' ? 'Today’s briefing' : kind === 'custom' ? 'Custom briefing' : 'Story summary'),
     ...(kind === 'story' ? { subtitle: summary.story_title || '', storyId } : {}),
     url: summary.audio_url,
     durationSeconds: Number(summary.duration_seconds) || 0,
