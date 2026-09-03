@@ -151,3 +151,96 @@ class CustomBriefingWorkerTests(TestCase):
             self.assertTrue((Path(media_root) / summary.audio.name).is_file())
             self.assertEqual(VoiceSummary.objects.count(), 1)
             compose_custom_script.assert_called_once()
+
+    @patch('brain.briefing_pipeline.open_briefing_tts_session')
+    @patch('brain.briefing_pipeline.compose_custom_script')
+    def test_deep_custom_job_composes_deep_and_publishes_deep_dive_summary(
+        self, compose_custom_script, open_session
+    ):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        now = timezone.now()
+        stories = [
+            Story.objects.create(
+                title=f'Deep story {index}', summary=f'Summary {index}.',
+                category='news', importance=0.5, decay='medium', published_at=now,
+            )
+            for index in range(3)
+        ]
+        compose_custom_script.return_value = 'First deep sentence. Second deep sentence.'
+
+        def generate(text, output, model=None, timeout=None, seed=None):
+            write_test_wav(Path(output))
+            return {
+                'duration_seconds': 0.1,
+                'bytes': Path(output).stat().st_size,
+                'model': model,
+                'route': 'jetson',
+                'host': 'jetson',
+            }
+
+        session = Mock()
+        session.generate.side_effect = generate
+        session.pc_was_online = False
+        session.pc_woken_by_job = False
+        open_session.return_value = session
+        job, _ = create_or_reuse_custom_job([s.pk for s in stories], deep=True)
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            call_command('run_briefing_worker', '--once')
+
+            job.refresh_from_db()
+            self.assertEqual(job.status, BriefingJob.Status.COMPLETED)
+            self.assertIsNotNone(job.completed_summary)
+            summary = job.completed_summary
+            self.assertEqual(summary.kind, VoiceSummary.Kind.CUSTOM)
+            self.assertTrue(summary.deep_dive)
+            self.assertEqual(summary.story_ids, [s.pk for s in stories])
+            self.assertEqual(summary.title, f'Deep dive · {len(stories)} stories')
+            self.assertTrue(summary.audio)
+            self.assertTrue((Path(media_root) / summary.audio.name).is_file())
+            self.assertEqual(VoiceSummary.objects.count(), 1)
+            compose_custom_script.assert_called_once()
+            self.assertEqual(compose_custom_script.call_args.kwargs.get('deep'), True)
+
+    @patch('brain.briefing_pipeline.open_briefing_tts_session')
+    @patch('brain.briefing_pipeline.compose_custom_script')
+    def test_brief_custom_job_publishes_brief_title_and_deep_dive_false(
+        self, compose_custom_script, open_session
+    ):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        now = timezone.now()
+        stories = [
+            Story.objects.create(
+                title=f'Brief story {index}', summary=f'Summary {index}.',
+                category='news', importance=0.5, decay='medium', published_at=now,
+            )
+            for index in range(2)
+        ]
+        compose_custom_script.return_value = 'First brief sentence. Second brief sentence.'
+
+        def generate(text, output, model=None, timeout=None, seed=None):
+            write_test_wav(Path(output))
+            return {
+                'duration_seconds': 0.1,
+                'bytes': Path(output).stat().st_size,
+                'model': model,
+                'route': 'jetson',
+                'host': 'jetson',
+            }
+
+        session = Mock()
+        session.generate.side_effect = generate
+        session.pc_was_online = False
+        session.pc_woken_by_job = False
+        open_session.return_value = session
+        job, _ = create_or_reuse_custom_job([s.pk for s in stories])
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            call_command('run_briefing_worker', '--once')
+
+            job.refresh_from_db()
+            summary = job.completed_summary
+            self.assertFalse(summary.deep_dive)
+            self.assertEqual(summary.title, f'Custom briefing · {len(stories)} stories')
+            compose_custom_script.assert_called_once()
+            self.assertEqual(compose_custom_script.call_args.kwargs.get('deep'), False)

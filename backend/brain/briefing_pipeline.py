@@ -463,14 +463,19 @@ def _publish(job_id, worker_id: str) -> BriefingJob:
                     raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
                 from brain.briefing_jobs import briefing_length_label
                 if locked.kind == BriefingJob.Kind.CUSTOM:
+                    if locked.deep_dive:
+                        title = f"Deep dive · {len(locked.selected_story_ids or [])} stories"
+                    else:
+                        title = f"Custom briefing · {len(locked.selected_story_ids or [])} stories"
                     summary = VoiceSummary.objects.create(
                         kind=VoiceSummary.Kind.CUSTOM,
-                        title=f"Custom briefing · {len(locked.selected_story_ids or [])} stories",
+                        title=title,
                         script=locked.script,
                         audio=final_relative,
                         duration_seconds=float(metadata["duration_seconds"]),
                         model=DAILY_MODEL,
                         story_ids=locked.selected_story_ids,
+                        deep_dive=locked.deep_dive,
                     )
                 else:
                     summary = VoiceSummary.objects.create(
@@ -577,7 +582,7 @@ def execute_briefing_job(job_id, worker_id: str) -> BriefingJob:
                 stories = list(Story.objects.filter(pk__in=story_ids))
                 by_id = {story.pk: story for story in stories}
                 stories = [by_id[sid] for sid in story_ids if sid in by_id]
-                script = compose_custom_script(stories)
+                script = compose_custom_script(stories, deep=job.deep_dive)
                 _stage(
                     job_id, worker_id, BriefingJob.Stage.TTS_PLANNING, "composed",
                     "Custom spoken briefing script stored",
