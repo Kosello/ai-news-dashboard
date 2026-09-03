@@ -23,7 +23,7 @@ services:
       BRAIN_CA_CERT: /run/secrets/pi-caddy-root.crt
       BRAIN_TIMEOUT: "240"
       BRAIN_MAX_TOKENS: "1200"
-      BRAIN_RETRIES: "1"
+      BRAIN_RETRIES: "3"
       BRIEFING_JOBS_ENABLED: "1"
       # Dev policy: enable new dispatches; existing rows are never rewritten.
       MODERATION_WRITES_ENABLED: "1"
@@ -85,7 +85,7 @@ services:
       BRAIN_CA_CERT: /run/secrets/pi-caddy-root.crt
       BRAIN_TIMEOUT: "240"
       BRAIN_MAX_TOKENS: "1200"
-      BRAIN_RETRIES: "1"
+      BRAIN_RETRIES: "3"
       BRIEFING_JOBS_ENABLED: "1"
       # Dev policy: enable new dispatches; existing rows are never rewritten.
       MODERATION_WRITES_ENABLED: "1"
