@@ -342,13 +342,12 @@ class RoutingPreferenceTests(TestCase):
             session._generate_jetson = jetson_fail
             session._generate_pc = lambda *a, **k: {'duration_seconds': 1.0, 'bytes': 4}
             session.pc_was_online = False
-            session.wake_pc = lambda: None
-            session._wait_for_pc = lambda: True
             result = session.generate(
                 'hello', Path(directory) / 'out.wav',
             )
             self.assertEqual(result['route'], 'wol_pc')
             self.assertTrue(session.pc_woken_by_job)
+            wake.assert_called_once_with()
 
 
 class EllaJetsonTransportTests(TestCase):
