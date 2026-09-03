@@ -1,0 +1,41 @@
+#!/bin/sh
+# pre-merge-commit — the CI-as-reviewer gate.
+# Runs the full backend+frontend suite before a merge is allowed to complete,
+# so a red branch can never reach main (trunk-based discipline).
+# Bypass only with SKIP_GATE=1 (docs-only/emergency).
+
+set -u
+
+# Only gate when merging INTO main/master (trunk-based). Merges between feature
+# branches stay cheap until they touch main.
+CURRENT=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '')
+case "$CURRENT" in
+  main|master) ;;
+  *)
+    echo "[gate] on '$CURRENT' (not main) — skipping merge gate"
+    exit 0
+    ;;
+esac
+
+if [ "${SKIP_GATE:-0}" = "1" ]; then
+  echo "[gate] SKIP_GATE=1 — skipping test gate"
+  exit 0
+fi
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo '.')
+GATE="$ROOT/scripts/agent/ci-test-gate.sh"
+if [ ! -x "$GATE" ]; then
+  echo "[gate] $GATE not found / not executable. Run scripts/agent/install-hooks.sh"
+  exit 1
+fi
+
+echo "[gate] running CI test gate before merge..."
+"$GATE"
+RESULT=$?
+
+if [ "$RESULT" -ne 0 ]; then
+  echo "[gate] RED — merge blocked. Fix the suite, or SKIP_GATE=1 to override."
+  exit 1
+fi
+echo "[gate] GREEN — merge allowed."
+exit 0
