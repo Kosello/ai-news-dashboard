@@ -12,6 +12,7 @@ import {
   fetchStream,
   fetchVoice,
   findMore,
+  generateCustomVoice,
   generateDailyVoice,
   generateStoryVoice,
   resolveBriefingJob,
@@ -22,7 +23,7 @@ import {
   sendFeedback,
   teachInterests,
   triggerIngest,
-} from './api'
+} from './api.js'
 
 export const useStore = create((set, get) => ({
   // Data
@@ -284,6 +285,17 @@ export const useStore = create((set, get) => ({
     }
   },
 
+  // ── Custom briefing basket ─────────────────────────────
+
+  basket: [], // ordered story ids selected for a custom briefing
+
+  toggleBasket: (id) => set((state) => {
+    const has = state.basket.includes(id)
+    return { basket: has ? state.basket.filter((item) => item !== id) : [...state.basket, id] }
+  }),
+
+  clearBasket: () => set({ basket: [] }),
+
   // ── Voice summaries ─────────────────────────────────────────
 
   voice: null, // completed playable audio only
@@ -414,6 +426,36 @@ export const useStore = create((set, get) => ({
       }
       if (kind !== 'daily') set({ voiceGenerating: false })
       return generated
+    } catch (error) {
+      set({ voiceError: String(error.message || error), voiceGenerating: false })
+      return null
+    }
+  },
+
+  generateCustom: async () => {
+    const basket = get().basket
+    if (!basket.length) return null
+    set({ voiceGenerating: true, voiceError: null })
+    try {
+      const generated = await generateCustomVoice(basket)
+      set((state) => ({
+        activeBriefingJob: generated,
+        briefingJobs: [generated, ...state.briefingJobs.filter((job) => String(job.id) !== String(generated.id))],
+        voiceGenerating: ['queued', 'running', 'retrying'].includes(generated.status),
+      }))
+      let completedJob = generated
+      while (briefingJobOutcome(completedJob).state === 'pending') {
+        await new Promise((resolve) => setTimeout(resolve, 3000))
+        completedJob = await get().refreshBriefingJob(generated.id)
+        if (!completedJob) throw new Error('The briefing job status could not be read.')
+      }
+      const outcome = briefingJobOutcome(completedJob)
+      if (outcome.state === 'failed') throw new Error(outcome.message)
+      const latestVoice = get().voice || await get().loadVoice()
+      const custom = latestVoice?.custom || null
+      if (!custom?.audio_url) throw new Error('The completed briefing did not include audio.')
+      set({ voiceGenerating: false })
+      return custom
     } catch (error) {
       set({ voiceError: String(error.message || error), voiceGenerating: false })
       return null

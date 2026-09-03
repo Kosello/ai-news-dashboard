@@ -154,3 +154,11 @@ export function resolveBriefingJob(id, action = 'self_heal') {
 export function generateStoryVoice(id) {
   return request(`/voice/story/${id}/`, { method: 'POST' })
 }
+
+export function generateCustomVoice(storyIds) {
+  return request('/briefing-jobs/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'custom', story_ids: storyIds.map(String), refresh: false }),
+  })
+}
