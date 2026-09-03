@@ -315,6 +315,28 @@ class BriefingJobAPITests(TestCase):
         self.assertEqual(detail.data['requested_minutes'], 15)
         self.assertIn('available_actions', detail.data)
 
+    def test_custom_post_returns_202_with_custom_job(self):
+        response = self.client.post(
+            '/api/briefing-jobs/',
+            {'kind': 'custom', 'story_ids': [1, 2, 3]},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.data['kind'], BriefingJob.Kind.CUSTOM)
+        self.assertEqual(response.data['selected_story_ids'], [1, 2, 3])
+        self.assertFalse(response.data['reused'])
+        job = BriefingJob.objects.get()
+        self.assertEqual(job.kind, BriefingJob.Kind.CUSTOM)
+        self.assertEqual(job.selected_story_ids, [1, 2, 3])
+
+    def test_custom_post_rejects_empty_story_ids(self):
+        response = self.client.post(
+            '/api/briefing-jobs/',
+            {'kind': 'custom', 'story_ids': []},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 400)
+
     def test_cancel_retry_and_guarded_self_heal_transitions(self):
         active = BriefingJob.objects.create(idempotency_key='cancel-active')
         cancelled = self.client.post(f'/api/briefing-jobs/{active.pk}/cancel/', {}, format='json')

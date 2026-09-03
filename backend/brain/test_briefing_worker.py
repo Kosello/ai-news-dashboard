@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 
-from brain.models import BriefingChunk, BriefingJob, IngestRun, VoiceSummary
+from brain.models import BriefingChunk, BriefingJob, IngestRun, Story, VoiceSummary
 from brain.tts import TTSUnavailableError
 
 
@@ -100,3 +100,54 @@ class BriefingWorkerTests(TestCase):
         event_types = list(job.events.values_list('event_type', flat=True))
         self.assertIn('chunk_failed', event_types)
         self.assertIn('failed', event_types)
+
+
+@override_settings(BRIEFING_JOBS_ENABLED=True)
+class CustomBriefingWorkerTests(TestCase):
+    @patch('brain.briefing_pipeline.open_briefing_tts_session')
+    @patch('brain.briefing_pipeline.compose_custom_script')
+    def test_custom_job_publishes_custom_voice_summary_with_story_ids(
+        self, compose_custom_script, open_session
+    ):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        now = timezone.now()
+        stories = [
+            Story.objects.create(
+                title=f'Custom story {index}', summary=f'Summary {index}.',
+                category='news', importance=0.5, decay='medium', published_at=now,
+            )
+            for index in range(3)
+        ]
+        compose_custom_script.return_value = 'First custom sentence. Second custom sentence.'
+
+        def generate(text, output, model=None, timeout=None, seed=None):
+            write_test_wav(Path(output))
+            return {
+                'duration_seconds': 0.1,
+                'bytes': Path(output).stat().st_size,
+                'model': model,
+                'route': 'jetson',
+                'host': 'jetson',
+            }
+
+        session = Mock()
+        session.generate.side_effect = generate
+        session.pc_was_online = False
+        session.pc_woken_by_job = False
+        open_session.return_value = session
+        job, _ = create_or_reuse_custom_job([s.pk for s in stories])
+
+        with TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+            call_command('run_briefing_worker', '--once')
+
+            job.refresh_from_db()
+            self.assertEqual(job.status, BriefingJob.Status.COMPLETED)
+            self.assertIsNotNone(job.completed_summary)
+            summary = job.completed_summary
+            self.assertEqual(summary.kind, VoiceSummary.Kind.CUSTOM)
+            self.assertEqual(summary.story_ids, [s.pk for s in stories])
+            self.assertEqual(summary.title, f'Custom briefing · {len(stories)} stories')
+            self.assertTrue(summary.audio)
+            self.assertTrue((Path(media_root) / summary.audio.name).is_file())
+            self.assertEqual(VoiceSummary.objects.count(), 1)
+            compose_custom_script.assert_called_once()

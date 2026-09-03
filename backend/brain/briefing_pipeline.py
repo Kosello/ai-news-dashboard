@@ -462,15 +462,26 @@ def _publish(job_id, worker_id: str) -> BriefingJob:
                 if locked.status != BriefingJob.Status.RUNNING or locked.worker_id != worker_id:
                     raise BriefingWorkerLeaseLost("Briefing job is no longer owned by this worker")
                 from brain.briefing_jobs import briefing_length_label
-                summary = VoiceSummary.objects.create(
-                    kind=VoiceSummary.Kind.DAILY,
+                if locked.kind == BriefingJob.Kind.CUSTOM:
+                    summary = VoiceSummary.objects.create(
+                        kind=VoiceSummary.Kind.CUSTOM,
+                        title=f"Custom briefing · {len(locked.selected_story_ids or [])} stories",
+                        script=locked.script,
+                        audio=final_relative,
+                        duration_seconds=float(metadata["duration_seconds"]),
+                        model=DAILY_MODEL,
+                        story_ids=locked.selected_story_ids,
+                    )
+                else:
+                    summary = VoiceSummary.objects.create(
+                        kind=VoiceSummary.Kind.DAILY,
                         title=f"Briefing · {briefing_length_label(locked.requested_minutes)} · {timezone.localdate().isoformat()}",
-                    script=locked.script,
-                    audio=final_relative,
-                    duration_seconds=float(metadata["duration_seconds"]),
-                    model=DAILY_MODEL,
-                    story_ids=locked.selected_story_ids,
-                )
+                        script=locked.script,
+                        audio=final_relative,
+                        duration_seconds=float(metadata["duration_seconds"]),
+                        model=DAILY_MODEL,
+                        story_ids=locked.selected_story_ids,
+                    )
                 locked.completed_summary = summary
                 locked.status = BriefingJob.Status.COMPLETED
                 locked.stage = BriefingJob.Stage.COMPLETED

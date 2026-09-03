@@ -694,6 +694,17 @@ def briefing_jobs_view(request):
         return Response({'jobs': [serialize_job(job) for job in jobs]})
 
     data = request.data or {}
+    kind = data.get('kind', BriefingJob.Kind.DAILY)
+    if kind == BriefingJob.Kind.CUSTOM:
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        story_ids = data.get('story_ids') or []
+        try:
+            job, reused = create_or_reuse_custom_job(story_ids)
+        except ValueError as exc:
+            return Response({'detail': str(exc)}, status=400)
+        payload = serialize_job(job)
+        payload['reused'] = reused
+        return Response(payload, status=202)
     try:
         minutes = int(data.get('requested_minutes', data.get('minutes', 15)))
     except (TypeError, ValueError):
