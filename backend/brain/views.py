@@ -659,6 +659,7 @@ def voice_view(request):
         VoiceSummary.objects.select_related('story').order_by('-created_at')
     )
     daily = next((summary for summary in summaries if summary.kind == VoiceSummary.Kind.DAILY and summary.audio), None)
+    custom = next((summary for summary in summaries if summary.kind == VoiceSummary.Kind.CUSTOM and summary.audio), None)
     latest_story_briefs = {}
     for summary in summaries:
         if summary.kind == VoiceSummary.Kind.STORY and summary.story_id not in latest_story_briefs:
@@ -671,6 +672,7 @@ def voice_view(request):
     ]
     return Response({
         'daily': _voice_summary_payload(daily) if daily else None,
+        'custom': _voice_summary_payload(custom) if custom else None,
         'stories': {
             str(story_id): _voice_summary_payload(summary)
             for story_id, summary in latest_story_briefs.items()

@@ -53,6 +53,26 @@ class VoiceArchiveAPITests(TestCase):
         self.assertEqual(response.data['archive'][0]['story_id'], self.story.pk)
         self.assertEqual(response.data['archive'][0]['story_title'], self.story.title)
 
+    def test_get_returns_latest_custom_summary_under_custom_key(self):
+        now = timezone.now()
+        old_custom = self.make_summary('custom', 'Old custom brief', now - timedelta(hours=3), self.story)
+        new_custom = self.make_summary('custom', 'New custom brief', now, self.story)
+
+        response = self.client.get('/api/voice/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['custom']['id'], new_custom.pk)
+        self.assertEqual(response.data['custom']['kind'], 'custom')
+        self.assertEqual(response.data['custom']['story_ids'], [self.story.pk])
+
+    def test_get_returns_none_custom_when_no_custom_summary(self):
+        self.make_summary('daily', 'Only daily', timezone.now())
+
+        response = self.client.get('/api/voice/')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.data['custom'])
+
 
 class VoiceGenerationArchiveTests(TestCase):
     def test_generating_a_new_daily_summary_keeps_previous_audio(self):
