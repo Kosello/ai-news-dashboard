@@ -323,12 +323,15 @@ def create_or_reuse_job(minutes: int, refresh: bool = True, kind: str = Briefing
 
 
 @_retry_sqlite_locks
-def create_or_reuse_custom_job(story_ids, refresh: bool = False) -> tuple[BriefingJob, bool]:
+def create_or_reuse_custom_job(story_ids, refresh: bool = False, deep: bool = False) -> tuple[BriefingJob, bool]:
     """Create a queued custom job for the exact given stories, idempotently.
 
     ``story_ids`` must be a non-empty list of at most 16 story ids. The job
     never refreshes the feed and never auto-selects stories: composition uses
     exactly the persisted ``selected_story_ids``.
+
+    When ``deep`` is True, the job is a deep-dive variant (longer, slower
+    script) and is keyed separately from the brief form so the two coexist.
     """
     # Coerce incoming ids to ints once and dedupe while preserving order, so
     # string ids from the frontend (e.g. ["1","2","3"]) are stored as ints and
@@ -341,7 +344,7 @@ def create_or_reuse_custom_job(story_ids, refresh: bool = False) -> tuple[Briefi
         raise ValueError("story_ids must contain at most 16 stories")
     sorted_ids = sorted(story_ids)
     key = hashlib.sha256(
-        f"{BriefingJob.Kind.CUSTOM}:stories={sorted_ids}".encode("utf-8")
+        f"{BriefingJob.Kind.CUSTOM}:deep={int(bool(deep))}:stories={sorted_ids}".encode("utf-8")
     ).hexdigest()
     prefer_host = str(getattr(django_settings, "BRIEFING_TTS_PREFER_HOST", "auto")).strip().lower() or "auto"
 
@@ -360,6 +363,7 @@ def create_or_reuse_custom_job(story_ids, refresh: bool = False) -> tuple[Briefi
                     kind=BriefingJob.Kind.CUSTOM,
                     requested_minutes=15,
                     refresh=bool(refresh),
+                    deep_dive=bool(deep),
                     idempotency_key=key,
                     selected_story_ids=story_ids,
                     tts_prefer_host=prefer_host,

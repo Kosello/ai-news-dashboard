@@ -520,6 +520,31 @@ class CustomJobCreationTests(TestCase):
         with self.assertRaises(ValueError):
             create_or_reuse_custom_job(['1', 'not-an-int'])
 
+    def test_create_custom_job_deep_sets_deep_dive_flag(self):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        job, reused = create_or_reuse_custom_job([10, 20, 30], deep=True)
+        self.assertFalse(reused)
+        self.assertTrue(job.deep_dive)
+        self.assertEqual(job.kind, BriefingJob.Kind.CUSTOM)
+
+    def test_create_custom_job_brief_and_deep_are_distinct_jobs(self):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        brief, _ = create_or_reuse_custom_job([1, 2, 3])
+        deep, _ = create_or_reuse_custom_job([1, 2, 3], deep=True)
+        self.assertFalse(brief.deep_dive)
+        self.assertTrue(deep.deep_dive)
+        self.assertNotEqual(brief.pk, deep.pk)
+        self.assertEqual(BriefingJob.objects.count(), 2)
+
+    def test_create_custom_job_deep_reuses_equivalent_active_deep_job(self):
+        from brain.briefing_jobs import create_or_reuse_custom_job
+        first, _ = create_or_reuse_custom_job([1, 2, 3], deep=True)
+        second, reused = create_or_reuse_custom_job([3, 2, 1], deep=True)
+        self.assertTrue(reused)
+        self.assertEqual(first.pk, second.pk)
+        self.assertTrue(second.deep_dive)
+        self.assertEqual(BriefingJob.objects.count(), 1)
+
 
 class CustomJobPipelineTests(TestCase):
     def test_custom_job_composes_from_given_ids_and_skips_daily_composer(self):
