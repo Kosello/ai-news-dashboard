@@ -19,6 +19,7 @@ from brain.tts import (
     generate_speech,
 )
 from brain.voice import (
+    CUSTOM_USER,
     DAILY_TARGET_MAX_WORDS,
     DAILY_TARGET_MIN_WORDS,
     DAILY_USER,
@@ -199,6 +200,53 @@ class CustomComposeTests(TestCase):
         with patch('brain.voice._compose', return_value=script_text):
             script = compose_custom_script(stories)
         self.assertEqual(script, script_text)
+
+    def test_compose_custom_script_deep_uses_longer_budget_and_deep_prompt(self):
+        from brain.voice import DEEP_MAX_CHARS, DEEP_MIN_WORDS
+        now = timezone.now()
+        stories = [make_story(f'Deep story {index}', now - timedelta(hours=index + 1)) for index in range(3)]
+        script_text = ' '.join(['word'] * DEEP_MIN_WORDS)
+        with patch('brain.voice._compose', return_value=script_text) as compose:
+            script = compose_custom_script(stories, deep=True)
+        self.assertEqual(script, script_text)
+        compose.assert_called_once()
+        # Deep uses a 6000-token budget and a 3000-word target.
+        self.assertEqual(compose.call_args.kwargs['max_tokens'], 6000)
+        self.assertEqual(compose.call_args.kwargs['target_words'], 3000)
+        # The deep prompt is distinct from the brief prompt.
+        user = compose.call_args.args[2]
+        self.assertNotEqual(user, CUSTOM_USER.format(max_words=900, stories=''))
+        for story in stories:
+            self.assertIn(story.title, user)
+
+    def test_compose_custom_script_deep_raises_below_deep_minimum_word_floor(self):
+        from brain.client import BrainError
+        from brain.voice import DEEP_MIN_WORDS
+        now = timezone.now()
+        stories = [make_story('One story', now - timedelta(hours=1))]
+        stub = ' '.join(['word'] * (DEEP_MIN_WORDS - 1))
+        with patch('brain.voice._compose', return_value=stub):
+            with self.assertRaisesRegex(BrainError, 'too short'):
+                compose_custom_script(stories, deep=True)
+
+    def test_compose_custom_script_deep_accepts_script_at_deep_minimum_word_floor(self):
+        from brain.voice import DEEP_MIN_WORDS
+        now = timezone.now()
+        stories = [make_story('One story', now - timedelta(hours=1))]
+        script_text = ' '.join(['word'] * DEEP_MIN_WORDS)
+        with patch('brain.voice._compose', return_value=script_text):
+            script = compose_custom_script(stories, deep=True)
+        self.assertEqual(script, script_text)
+
+    def test_compose_custom_script_brief_path_is_unchanged(self):
+        now = timezone.now()
+        stories = [make_story('Brief story', now - timedelta(hours=1))]
+        script_text = ' '.join(['word'] * 50)
+        with patch('brain.voice._compose', return_value=script_text) as compose:
+            script = compose_custom_script(stories)
+        self.assertEqual(script, script_text)
+        self.assertEqual(compose.call_args.kwargs['max_tokens'], 2000)
+        self.assertEqual(compose.call_args.kwargs['target_words'], 900)
 
 class PCPreferenceTests(TestCase):
     @patch('brain.tts.PI_CONTROL_TOKEN', 'configured')

@@ -37,6 +37,11 @@ CUSTOM_MAX_STORIES = 16
 # but a real one covering even a single story should be well over this; a
 # collapsed stub would fall far below it.
 CUSTOM_MIN_WORDS = 40
+# Deep-dive custom briefing: a longer, slower, more relaxed spoken form.
+DEEP_MAX_CHARS = 36000
+DEEP_MIN_WORDS = 1200
+DEEP_TARGET_WORDS = 3000
+DEEP_MAX_TOKENS = 6000
 
 BRIEFING_PROFILES = {
     2: {'label': 'Short', 'min_words': 180, 'max_words': 260, 'story_limit': 3},
@@ -85,6 +90,23 @@ CUSTOM_SYSTEM = (
 CUSTOM_USER = (
     'Write a spoken briefing that covers each of these stories in the given order, '
     'aiming for about {max_words} words total. '
+    'Plain spoken language, no markdown, no URLs, no symbols. '
+    'Spell out numbers and model names the way they are pronounced.\n\n'
+    'Stories:\n{stories}\n\n'
+    'JSON: {{"script": "..."}}'
+)
+
+DEEP_SYSTEM = (
+    'You write long-form spoken news deep dives for a voice assistant. '
+    'Respond ONLY with a JSON object. CRITICAL: Do NOT include any reasoning, '
+    'explanation, or markdown. Output ONLY a single line of valid JSON.'
+)
+
+DEEP_USER = (
+    'Write a deep-dive spoken briefing that covers each of these stories in the given order, '
+    'aiming for about {max_words} words total. '
+    'Go much deeper than a short briefing: give each story a substantial, '
+    'relaxed, conversational treatment with background, context, and implications. '
     'Plain spoken language, no markdown, no URLs, no symbols. '
     'Spell out numbers and model names the way they are pronounced.\n\n'
     'Stories:\n{stories}\n\n'
@@ -241,11 +263,14 @@ def compose_story_script(story, brain=None):
     return script
 
 
-def compose_custom_script(stories, brain=None, max_words=900):
+def compose_custom_script(stories, brain=None, max_words=900, deep=False):
     """Brain-written spoken briefing covering exactly the given stories.
 
     Unlike the daily composer, this does NOT auto-select stories and does NOT
     enforce a minutes profile: the caller supplies the exact story list.
+
+    When ``deep`` is True, produce a longer, slower, more relaxed deep dive
+    (~3000 words) with a deeper per-topic prompt and a larger token budget.
     """
     brain = brain or BrainClient()
     stories = list(stories or [])
@@ -253,25 +278,40 @@ def compose_custom_script(stories, brain=None, max_words=900):
         raise BrainError('No stories provided for a custom briefing')
     if len(stories) > CUSTOM_MAX_STORIES:
         raise BrainError(f'Custom briefing supports at most {CUSTOM_MAX_STORIES} stories')
+    if deep:
+        max_words = DEEP_TARGET_WORDS
+        system = DEEP_SYSTEM
+        user = DEEP_USER.format(max_words=max_words, stories=_story_lines(stories))
+        max_tokens = DEEP_MAX_TOKENS
+        min_words = DEEP_MIN_WORDS
+        max_chars = DEEP_MAX_CHARS
+        stage = 'voice_custom_deep'
+    else:
+        system = CUSTOM_SYSTEM
+        user = CUSTOM_USER.format(max_words=max_words, stories=_story_lines(stories))
+        max_tokens = 2000
+        min_words = CUSTOM_MIN_WORDS
+        max_chars = DAILY_MAX_CHARS
+        stage = 'voice_custom'
     script = _compose(
         brain,
-        CUSTOM_SYSTEM,
-        CUSTOM_USER.format(max_words=max_words, stories=_story_lines(stories)),
-        max_tokens=2000,
-        stage='voice_custom',
+        system,
+        user,
+        max_tokens=max_tokens,
+        stage=stage,
         target_words=max_words,
     )
     if not script:
         raise BrainError('Brain returned an empty script')
     # Guard against under-generation (regression: a custom briefing collapsed
     # to a stub and was published as a short clip). Fail loudly below the floor.
-    if len(script.split()) < CUSTOM_MIN_WORDS:
+    if len(script.split()) < min_words:
         raise BrainError(
             f'Composed custom briefing script is too short: '
-            f'{len(script.split())} words < {CUSTOM_MIN_WORDS} minimum'
+            f'{len(script.split())} words < {min_words} minimum'
         )
-    if len(script) > DAILY_MAX_CHARS:
-        script = script[:DAILY_MAX_CHARS]
+    if len(script) > max_chars:
+        script = script[:max_chars]
     return script
 
 
