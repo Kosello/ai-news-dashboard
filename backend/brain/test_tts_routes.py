@@ -166,3 +166,97 @@ class EllaRoutingTests(TestCase):
         pc.assert_called_once()
         jetson.assert_called_once_with('test', Path('/tmp/test.wav'), JETSON_FALLBACK_MODEL, 40)
         shutdown.assert_not_called()
+
+
+class KokoroSpeedTests(SimpleTestCase):
+    def test_kokoro_command_appends_speed_flag_when_set(self):
+        from brain import tts_routing
+        from brain.models import TTSProvider
+        provider = TTSProvider(
+            key='kokoro', kind='local_ssh', model_name='kokoro',
+            voice='af_heart', remote_command='kokoro {voice} {output} {text}',
+        )
+        with patch.object(tts_routing, '_run_bounded_process') as run, \
+             patch.object(tts_routing, '_pc_ssh_command', return_value=['ssh', 'pc']) as pc_ssh, \
+             patch.object(tts_routing, '_validate_wav', return_value={'duration_seconds': 1.0, 'bytes': 4}):
+            run.return_value.returncode = 0
+            with TemporaryDirectory() as directory:
+                tts_routing._generate_kokoro(provider, 'hello', Path(directory) / 'out.wav', 60, speed=0.85)
+        remote_arg = pc_ssh.call_args.args[0]
+        self.assertIn('-s 0.85', remote_arg)
+
+    def test_kokoro_command_omits_speed_flag_when_none(self):
+        from brain import tts_routing
+        from brain.models import TTSProvider
+        provider = TTSProvider(
+            key='kokoro', kind='local_ssh', model_name='kokoro',
+            voice='af_heart', remote_command='kokoro {voice} {output} {text}',
+        )
+        with patch.object(tts_routing, '_run_bounded_process') as run, \
+             patch.object(tts_routing, '_pc_ssh_command', return_value=['ssh', 'pc']), \
+             patch.object(tts_routing, '_validate_wav', return_value={'duration_seconds': 1.0, 'bytes': 4}):
+            run.return_value.returncode = 0
+            with TemporaryDirectory() as directory:
+                tts_routing._generate_kokoro(provider, 'hello', Path(directory) / 'out.wav', 60)
+        command = run.call_args.args[0]
+        joined = ' '.join(command)
+        self.assertNotIn('-s ', joined)
+
+    def test_kokoro_command_omits_speed_flag_when_one(self):
+        from brain import tts_routing
+        from brain.models import TTSProvider
+        provider = TTSProvider(
+            key='kokoro', kind='local_ssh', model_name='kokoro',
+            voice='af_heart', remote_command='kokoro {voice} {output} {text}',
+        )
+        with patch.object(tts_routing, '_run_bounded_process') as run, \
+             patch.object(tts_routing, '_pc_ssh_command', return_value=['ssh', 'pc']), \
+             patch.object(tts_routing, '_validate_wav', return_value={'duration_seconds': 1.0, 'bytes': 4}):
+            run.return_value.returncode = 0
+            with TemporaryDirectory() as directory:
+                tts_routing._generate_kokoro(provider, 'hello', Path(directory) / 'out.wav', 60, speed=1.0)
+        command = run.call_args.args[0]
+        joined = ' '.join(command)
+        self.assertNotIn('-s ', joined)
+
+
+class HttpSpeedTests(SimpleTestCase):
+    def test_http_body_includes_speed_when_set(self):
+        from brain import tts_routing
+        from brain.models import TTSProvider
+        provider = TTSProvider(
+            key='my-http', kind='http', model_name='my-model', voice='v1',
+            base_url='https://example.com/tts/{voice}', key_env='MY_TTS_KEY',
+        )
+        with patch.object(tts_routing.os, 'environ', {'MY_TTS_KEY': 'secret'}), \
+             patch.object(tts_routing.urllib.request, 'urlopen') as urlopen, \
+             patch.object(tts_routing, '_validate_wav', return_value={'duration_seconds': 1.0, 'bytes': 4}):
+            response = Mock()
+            response.read.return_value = b'RIFF'
+            urlopen.return_value.__enter__.return_value = response
+            with TemporaryDirectory() as directory:
+                tts_routing._generate_http(provider, 'hello', Path(directory) / 'out.wav', 60, speed=0.85)
+        request = urlopen.call_args.args[0]
+        import json
+        body = json.loads(request.data.decode())
+        self.assertEqual(body['speed'], 0.85)
+
+    def test_http_body_omits_speed_when_none(self):
+        from brain import tts_routing
+        from brain.models import TTSProvider
+        provider = TTSProvider(
+            key='my-http', kind='http', model_name='my-model', voice='v1',
+            base_url='https://example.com/tts/{voice}', key_env='MY_TTS_KEY',
+        )
+        with patch.object(tts_routing.os, 'environ', {'MY_TTS_KEY': 'secret'}), \
+             patch.object(tts_routing.urllib.request, 'urlopen') as urlopen, \
+             patch.object(tts_routing, '_validate_wav', return_value={'duration_seconds': 1.0, 'bytes': 4}):
+            response = Mock()
+            response.read.return_value = b'RIFF'
+            urlopen.return_value.__enter__.return_value = response
+            with TemporaryDirectory() as directory:
+                tts_routing._generate_http(provider, 'hello', Path(directory) / 'out.wav', 60)
+        request = urlopen.call_args.args[0]
+        import json
+        body = json.loads(request.data.decode())
+        self.assertNotIn('speed', body)

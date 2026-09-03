@@ -46,7 +46,7 @@ class BriefingProviderSessionTests(TestCase):
 
     @staticmethod
     def _fake_dispatch(seen):
-        def dispatch(provider, text, output, timeout, seed=None):
+        def dispatch(provider, text, output, timeout, seed=None, speed=None):
             seen.append(provider.key)
             return {
                 'duration_seconds': 1.0,
@@ -75,7 +75,7 @@ class BriefingProviderSessionTests(TestCase):
         from brain import tts_routing
         seen = []
 
-        def dispatch(provider, text, output, timeout, seed=None):
+        def dispatch(provider, text, output, timeout, seed=None, speed=None):
             seen.append(provider.key)
             if provider.key == 'kokoro':
                 raise tts_routing.TTSUnavailableError('kokoro down')
@@ -107,3 +107,47 @@ class BriefingProviderSessionTests(TestCase):
         TTSProvider.objects.all().delete()
         session = open_briefing_tts_session()
         self.assertIsInstance(session, TTSRoutingSession)
+
+    def test_briefing_session_threads_speed_to_dispatch(self):
+        from brain import tts_routing
+        seen = {}
+
+        def dispatch(provider, text, output, timeout, seed=None, speed=None):
+            seen['speed'] = speed
+            return {
+                'duration_seconds': 1.0,
+                'bytes': 100,
+                'model': provider.model_name,
+                'route': provider.key,
+            }
+
+        with patch.object(tts_routing, 'pc_is_available', return_value=True), \
+             patch.object(tts_routing, '_dispatch', side_effect=dispatch):
+            session = open_briefing_tts_session(prefer_host='pc', speed=0.85)
+            try:
+                session.generate('hello', Path('/tmp/plan-speed.wav'))
+            finally:
+                session.close()
+        self.assertEqual(seen['speed'], 0.85)
+
+    def test_briefing_session_defaults_speed_to_none(self):
+        from brain import tts_routing
+        seen = {}
+
+        def dispatch(provider, text, output, timeout, seed=None, speed=None):
+            seen['speed'] = speed
+            return {
+                'duration_seconds': 1.0,
+                'bytes': 100,
+                'model': provider.model_name,
+                'route': provider.key,
+            }
+
+        with patch.object(tts_routing, 'pc_is_available', return_value=True), \
+             patch.object(tts_routing, '_dispatch', side_effect=dispatch):
+            session = open_briefing_tts_session(prefer_host='pc')
+            try:
+                session.generate('hello', Path('/tmp/plan-speed-none.wav'))
+            finally:
+                session.close()
+        self.assertIsNone(seen['speed'])

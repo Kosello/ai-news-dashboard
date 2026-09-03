@@ -40,6 +40,7 @@ DAILY_MODEL = os.environ.get('AKS_DAILY_TTS_MODEL', DEFAULT_MODEL)
 DEFAULT_LANGUAGE = 'en'
 MAX_SCRIPT_CHARS = 24000
 GENERATION_TIMEOUT = 600  # seconds per individual bounded TTS operation
+DEEP_TTS_SPEED = 0.85  # slower, more relaxed speech for deep-dive briefings
 PC_MODELS: set[str] = set()
 JETSON_MODELS = {'ella-v1-06b'}
 JETSON_FALLBACK_MODEL = 'ella-v1-06b'
@@ -729,10 +730,11 @@ class ProviderPlanSession:
     the legacy session: a session that wakes the PC shuts it down on close.
     """
 
-    def __init__(self, timeout: int = GENERATION_TIMEOUT, prefer_host: str = 'auto'):
+    def __init__(self, timeout: int = GENERATION_TIMEOUT, prefer_host: str = 'auto', speed: float | None = None):
         from brain import tts_routing
         self._routing = tts_routing
         self.default_timeout = timeout
+        self.speed = speed
         self.route = ""
         self.pc_woken_by_job = False
         self._closed = False
@@ -775,8 +777,10 @@ class ProviderPlanSession:
         *,
         timeout: int | None = None,
         seed: int | None = None,
+        speed: float | None = None,
     ) -> dict[str, object]:
         timeout = int(timeout or self.default_timeout)
+        speed = self.speed if speed is None else speed
         errors = []
         for provider in self._ordered():
             if self._is_pc(provider) and not (self.pc_was_online or self.pc_woken_by_job):
@@ -784,7 +788,7 @@ class ProviderPlanSession:
                     errors.append(f'{provider.key}: PC unreachable')
                     continue
             try:
-                info = self._routing._dispatch(provider, text, output, timeout, seed=seed)
+                info = self._routing._dispatch(provider, text, output, timeout, seed=seed, speed=speed)
             except (TTSUnavailableError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
                 errors.append(f'{provider.key}: {exc}')
                 continue
@@ -811,16 +815,20 @@ def open_briefing_tts_session(
     model: str = DAILY_MODEL,
     timeout: int = GENERATION_TIMEOUT,
     prefer_host: str = 'auto',
+    speed: float | None = None,
 ):
     """Open one route decision for a multi-chunk briefing.
 
     Dispatches through the persisted provider plan (the selection the
     briefing worker can see) whenever any provider is enabled; keeps the
     legacy Ella session only for pre-migration deployments with none.
+
+    ``speed`` is threaded to providers that support a speed flag (Kokoro,
+    HTTP); Ella/Qwen ignore it.
     """
     if _provider_plan_available():
         from brain import tts_routing  # late import: avoid module cycle
-        return ProviderPlanSession(timeout=timeout, prefer_host=prefer_host)
+        return ProviderPlanSession(timeout=timeout, prefer_host=prefer_host, speed=speed)
     return TTSRoutingSession(model, timeout, prefer_host=prefer_host)
 
 

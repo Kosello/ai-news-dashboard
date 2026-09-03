@@ -34,6 +34,7 @@ from brain.job_errors import classify_job_error, diagnose_job_error, sanitize_er
 from brain.models import BriefingChunk, BriefingJob, Story, VoiceSummary
 from brain.tts import (
     DAILY_MODEL,
+    DEEP_TTS_SPEED,
     MAX_WAV_BYTES,
     MAX_WAV_DURATION_SECONDS,
     TTSUnavailableError,
@@ -610,10 +611,12 @@ def execute_briefing_job(job_id, worker_id: str) -> BriefingJob:
 
         _ensure_owned(job_id, worker_id)
         chunks = _plan_chunks(job_id, worker_id)
+        job_for_speed = BriefingJob.objects.get(pk=job_id)
         session = open_briefing_tts_session(
             DAILY_MODEL,
             CHUNK_TIMEOUT_SECONDS,
-            prefer_host=resolve_tts_prefer_host(BriefingJob.objects.get(pk=job_id)),
+            prefer_host=resolve_tts_prefer_host(job_for_speed),
+            speed=DEEP_TTS_SPEED if job_for_speed.deep_dive else None,
         )
         try:
             for chunk in chunks:

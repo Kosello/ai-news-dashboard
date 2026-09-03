@@ -307,12 +307,14 @@ def _generic_ssh_command(provider: TTSProvider, *args: str) -> list[str]:
     ]
 
 
-def _generate_kokoro(provider: TTSProvider, text: str, output: Path, timeout: int) -> dict[str, object]:
+def _generate_kokoro(provider: TTSProvider, text: str, output: Path, timeout: int, speed: float | None = None) -> dict[str, object]:
     """Run Kokoro over SSH on the PC."""
     output = Path(output).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     remote_output = f'/tmp/aks-kokoro-{os.urandom(4).hex()}.wav'
     command = provider.remote_command.format(voice=provider.voice, output=remote_output, text=shlex.quote(text))
+    if speed is not None and speed != 1.0:
+        command += f' -s {speed}'
     remote = ' '.join(['timeout', '-k', '5', f'{timeout}s', 'bash', '-c', shlex.quote(command)])
     try:
         proc = _run_bounded_process(_pc_ssh_command(remote), timeout=timeout)
@@ -339,7 +341,7 @@ def _generate_kokoro(provider: TTSProvider, text: str, output: Path, timeout: in
     }
 
 
-def _generate_http(provider: TTSProvider, text: str, output: Path, timeout: int) -> dict[str, object]:
+def _generate_http(provider: TTSProvider, text: str, output: Path, timeout: int, speed: float | None = None) -> dict[str, object]:
     """POST to an HTTP TTS endpoint (ElevenLabs-style)."""
     api_key = os.environ.get(provider.key_env, '') if provider.key_env else ''
     if not api_key:
@@ -347,7 +349,10 @@ def _generate_http(provider: TTSProvider, text: str, output: Path, timeout: int)
     output = Path(output).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     url = provider.base_url.format(voice=provider.voice)
-    body = json.dumps({'text': text, 'model_id': provider.model_name}).encode()
+    payload = {'text': text, 'model_id': provider.model_name}
+    if speed is not None:
+        payload['speed'] = speed
+    body = json.dumps(payload).encode()
     request = urllib.request.Request(
         url, data=body, method='POST',
         headers={'Content-Type': 'application/json', 'xi-api-key': api_key},
@@ -370,17 +375,17 @@ def _generate_http(provider: TTSProvider, text: str, output: Path, timeout: int)
     }
 
 
-def _dispatch(provider: TTSProvider, text: str, output: Path, timeout: int, seed: int | None = None) -> dict[str, object]:
+def _dispatch(provider: TTSProvider, text: str, output: Path, timeout: int, seed: int | None = None, speed: float | None = None) -> dict[str, object]:
     """Dispatch a single provider by kind."""
     if provider.kind == TTSProvider.Kind.HTTP:
-        return _generate_http(provider, text, output, timeout)
+        return _generate_http(provider, text, output, timeout, speed=speed)
     if provider.key == 'ella-pc':
         profile = PC_PROFILES['ella-v1-17b']
         return _generate_pc_profile_speech(text, output, profile, timeout, seed=seed)
     if provider.key == 'ella-jetson':
         return _generate_jetson_speech(text, output, JETSON_FALLBACK_MODEL, timeout)
     if provider.key == 'kokoro':
-        return _generate_kokoro(provider, text, output, timeout)
+        return _generate_kokoro(provider, text, output, timeout, speed=speed)
     raise TTSUnavailableError(f'Unsupported local_ssh provider: {provider.key}')
 
 
