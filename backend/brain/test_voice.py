@@ -24,6 +24,7 @@ from brain.voice import (
     DAILY_USER,
     _top_stories,
     briefing_options,
+    compose_custom_script,
     compose_daily_script,
 )
 
@@ -144,6 +145,39 @@ class DailyPromptTests(TestCase):
         from brain.client import BrainError
         with self.assertRaises(BrainError):
             compose_daily_script(StubBrain(), minutes=15)
+
+class CustomComposeTests(TestCase):
+    def test_compose_custom_script_returns_composed_script_for_given_stories(self):
+        now = timezone.now()
+        stories = [make_story(f'Custom story {index}', now - timedelta(hours=index + 1)) for index in range(3)]
+        with patch('brain.voice._compose', return_value='A custom spoken briefing script.') as compose:
+            script = compose_custom_script(stories)
+        self.assertEqual(script, 'A custom spoken briefing script.')
+        compose.assert_called_once()
+        # The user prompt must include every given story in order.
+        user = compose.call_args.args[2]
+        for story in stories:
+            self.assertIn(story.title, user)
+
+    def test_compose_custom_script_rejects_empty_list(self):
+        from brain.client import BrainError
+        with self.assertRaises(BrainError):
+            compose_custom_script([])
+
+    def test_compose_custom_script_rejects_more_than_sixteen_stories(self):
+        from brain.client import BrainError
+        now = timezone.now()
+        stories = [make_story(f'Story {index}', now - timedelta(hours=index + 1)) for index in range(17)]
+        with self.assertRaises(BrainError):
+            compose_custom_script(stories)
+
+    def test_compose_custom_script_raises_when_brain_returns_empty_script(self):
+        from brain.client import BrainError
+        now = timezone.now()
+        stories = [make_story('One story', now - timedelta(hours=1))]
+        with patch('brain.voice._compose', return_value=''):
+            with self.assertRaises(BrainError):
+                compose_custom_script(stories)
 
 class PCPreferenceTests(TestCase):
     @patch('brain.tts.PI_CONTROL_TOKEN', 'configured')

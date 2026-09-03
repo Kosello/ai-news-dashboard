@@ -32,6 +32,7 @@ DAILY_TARGET_MIN_WORDS = 360
 DAILY_TARGET_MAX_WORDS = 420
 DAILY_FALLBACK_HOURS = 48
 STORY_MAX_CHARS = 1200
+CUSTOM_MAX_STORIES = 16
 
 BRIEFING_PROFILES = {
     2: {'label': 'Short', 'min_words': 180, 'max_words': 260, 'story_limit': 3},
@@ -68,6 +69,21 @@ STORY_USER = (
     'One or two sentences, plain spoken language, no markdown, no URLs, no symbols. '
     'Spell out numbers and model names the way they are pronounced.\n\n'
     'Title: {title}\nSummary: {summary}\n\n'
+    'JSON: {{"script": "..."}}'
+)
+
+CUSTOM_SYSTEM = (
+    'You write short spoken news briefings for a voice assistant. '
+    'Respond ONLY with a JSON object. CRITICAL: Do NOT include any reasoning, '
+    'explanation, or markdown. Output ONLY a single line of valid JSON.'
+)
+
+CUSTOM_USER = (
+    'Write a spoken briefing that covers each of these stories in the given order, '
+    'aiming for about {max_words} words total. '
+    'Plain spoken language, no markdown, no URLs, no symbols. '
+    'Spell out numbers and model names the way they are pronounced.\n\n'
+    'Stories:\n{stories}\n\n'
     'JSON: {{"script": "..."}}'
 )
 
@@ -218,6 +234,33 @@ def compose_story_script(story, brain=None):
     )
     if len(script) > STORY_MAX_CHARS:
         script = script[:STORY_MAX_CHARS]
+    return script
+
+
+def compose_custom_script(stories, brain=None, max_words=900):
+    """Brain-written spoken briefing covering exactly the given stories.
+
+    Unlike the daily composer, this does NOT auto-select stories and does NOT
+    enforce a minutes profile: the caller supplies the exact story list.
+    """
+    brain = brain or BrainClient()
+    stories = list(stories or [])
+    if not stories:
+        raise BrainError('No stories provided for a custom briefing')
+    if len(stories) > CUSTOM_MAX_STORIES:
+        raise BrainError(f'Custom briefing supports at most {CUSTOM_MAX_STORIES} stories')
+    script = _compose(
+        brain,
+        CUSTOM_SYSTEM,
+        CUSTOM_USER.format(max_words=max_words, stories=_story_lines(stories)),
+        max_tokens=2000,
+        stage='voice_custom',
+        target_words=max_words,
+    )
+    if not script:
+        raise BrainError('Brain returned an empty script')
+    if len(script) > DAILY_MAX_CHARS:
+        script = script[:DAILY_MAX_CHARS]
     return script
 
 
