@@ -78,7 +78,9 @@ scripts/agent/install-hooks.sh
 
 ## When GitHub-hosted CI becomes available
 
-The `scripts/agent/ci-test-gate.sh` commands are exactly what a
-`.github/workflows/ci.yml` would run. If a push token is added (see
-`github-auth` skill), mirror the gate into GitHub Actions so merges are also
-checked off-box.
+**DONE (2026-09-03):** `.github/workflows/ci.yml` mirrors `scripts/agent/ci-test-gate.sh`
+(backend `manage.py test` + frontend `npm test` + build) and runs on push/PR to
+`main`. Branch protection on `main` **requires** the `Backend tests` and
+`Frontend tests + build` checks, so a red suite blocks the merge off-box. The
+NAS pushes via a git credential store (token from the Pi's `gh`). To re-verify
+auth: `git push --dry-run origin <branch>` from the NAS.
