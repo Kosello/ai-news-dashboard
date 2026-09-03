@@ -705,8 +705,9 @@ def briefing_jobs_view(request):
                 {'detail': 'story_ids must be a list of story ids'},
                 status=400,
             )
+        deep_dive = bool(data.get('deep_dive', False))
         try:
-            job, reused = create_or_reuse_custom_job(story_ids)
+            job, reused = create_or_reuse_custom_job(story_ids, deep=deep_dive)
         except ValueError as exc:
             return Response({'detail': str(exc)}, status=400)
         payload = serialize_job(job)
@@ -841,6 +842,7 @@ def _voice_summary_payload(summary):
         'story_id': summary.story_id,
         'story_title': summary.story.title if summary.story_id and summary.story else '',
         'story_ids': summary.story_ids,
+        'deep_dive': summary.deep_dive,
         'created_at': summary.created_at.isoformat(),
     }
 

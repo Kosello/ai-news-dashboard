@@ -564,6 +564,7 @@ def serialize_job(job: BriefingJob) -> dict[str, Any]:
         "requested_minutes": job.requested_minutes,
         "length_label": briefing_length_label(job.requested_minutes),
         "refresh": job.refresh,
+        "deep_dive": job.deep_dive,
         "status": job.status,
         "stage": job.stage,
         "progress_current": job.progress_current,
