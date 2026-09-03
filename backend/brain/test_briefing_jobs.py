@@ -93,6 +93,18 @@ class BriefingJobModelTests(TestCase):
         with self.assertRaises(ValidationError):
             BriefingJobEvent.objects.filter(pk=event.pk).delete()
 
+    def test_custom_kind_is_available_on_job_and_voice_summary(self):
+        self.assertEqual(BriefingJob.Kind.CUSTOM, 'custom')
+        self.assertEqual(VoiceSummary.Kind.CUSTOM, 'custom')
+        job = BriefingJob.objects.create(
+            kind=BriefingJob.Kind.CUSTOM,
+            requested_minutes=15,
+            idempotency_key='custom-kind',
+            selected_story_ids=[1, 2, 3],
+        )
+        self.assertEqual(job.kind, 'custom')
+        self.assertEqual(job.selected_story_ids, [1, 2, 3])
+
     def test_stage_enum_exposes_explicit_resumable_pipeline_stages(self):
         stages = {choice.value for choice in BriefingJob.Stage}
         self.assertTrue({

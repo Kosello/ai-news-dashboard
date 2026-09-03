@@ -481,6 +481,7 @@ class VoiceSummary(TimeStampedModel):
     class Kind(models.TextChoices):
         DAILY = 'daily', 'Daily digest'
         STORY = 'story', 'Story brief'
+        CUSTOM = 'custom', 'Custom briefing'
 
     kind = models.CharField(max_length=16, choices=Kind.choices)
     story = models.ForeignKey(
@@ -506,6 +507,7 @@ class BriefingJob(models.Model):
     class Kind(models.TextChoices):
         DAILY = 'daily', 'Daily'
         NIGHTLY = 'nightly', 'Nightly (scheduled)'
+        CUSTOM = 'custom', 'Custom (user-selected)'
 
     class RequestedMinutes(models.IntegerChoices):
         TWO = 2, '2 minutes'
